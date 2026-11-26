@@ -1,0 +1,12 @@
+{
+  "display_name": "Monoprix",
+  "description": "Search Monoprix products and fill your courses.monoprix.fr cart from Claude.",
+  "long_description": "Shops on courses.monoprix.fr as you: searches products (your favourites first), shows prices, promotions, ingredients and allergens, lists your favourites and usual products, and reads and fills your cart. It never books a delivery slot, checks out or pays: you finish the order on the website.\n\nSetup:\n1. In Google Chrome (or Arc, Brave, Edge, Dia), sign in at https://courses.monoprix.fr.\n2. In Claude, ask: \"check my Monoprix connection\", then for example \"add milk, eggs and bread to my Monoprix cart\" or \"what is in my Monoprix cart?\".\n\nIf macOS asks to let \"security\" use your browser's Safe Storage key, click Always Allow: that is how the extension reads your Monoprix session. If Claude says the session expired or the anti-bot shield wants a fresh token, open courses.monoprix.fr in your browser and ask again.",
+  "platforms": ["darwin"],
+  "site": {
+    "group": "home",
+    "rank": 45,
+    "needs": ["A courses.monoprix.fr account", "Signed in at courses.monoprix.fr in Chrome, Arc, Brave, Edge or Dia"],
+    "risk": "unofficial-api"
+  }
+}
