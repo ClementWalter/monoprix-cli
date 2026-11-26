@@ -40,6 +40,9 @@ import subprocess
 import sys
 import tempfile
 import time
+import unicodedata
+from datetime import UTC, datetime, timedelta
+from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
 
 import click
@@ -51,9 +54,13 @@ BASE = "https://courses.monoprix.fr"
 HOST = "courses.monoprix.fr"
 TIMEOUT = 30
 MAX_RETRIES = 3
+# A burst of ~150 searches in a few minutes got the session a WAF captcha (2026-11-26).
+MIN_INTERVAL = float(os.environ.get("MONOPRIX_MIN_INTERVAL", "0.6"))
 MAX_PAGES = 40
 # The website asks 50 products per page; the API accepts the same.
 PAGE_SIZE = 50
+# PUT /v6/products answered 300 ids at once (measured); 100 keeps requests small.
+DECORATE_BATCH = 100
 SESSION_COOKIE = "global_sid"
 PRODUCT_ID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 RETAILER_ID = re.compile(r"^(?:MPX_)?(\d+)$", re.I)
@@ -173,6 +180,7 @@ class Monoprix:
                                "ecom-request-source": "web"})
         self.source = ""
         self._loaded = False
+        self._last = 0.0
         self._state: dict | None = None
 
     def load_cookies(self) -> None:
@@ -195,10 +203,18 @@ class Monoprix:
             self.s.cookies.set(k, v, domain=HOST)
         self._loaded = True
 
+    def _pace(self) -> None:
+        """Space requests MIN_INTERVAL apart: bursts make the WAF demand a captcha."""
+        wait = self._last + MIN_INTERVAL - time.monotonic()
+        if wait > 0:
+            time.sleep(wait)
+        self._last = time.monotonic()
+
     def _send(self, method: str, url: str, **kw):
         """One request with bounded retries on 429/5xx, honoring Retry-After."""
         self.load_cookies()
         for attempt in range(MAX_RETRIES + 1):
+            self._pace()
             r = self.s.request(method, url, timeout=TIMEOUT, allow_redirects=False, **kw)
             if (r.status_code != 429 and r.status_code < 500) or attempt == MAX_RETRIES:
                 break
@@ -262,34 +278,148 @@ def euros(value: str | None) -> str:
     return f"{value} €" if value is not None else "-"
 
 
+# --------------------------------------------------------------------------- #
+# Promotions: parsing and what a quantity really costs
+# --------------------------------------------------------------------------- #
+# The API gives promotions as French marketing text only; these are the forms
+# seen on every promoted product (3000 scanned 2026-11-26). Loyalty ("cagnotté")
+# money goes to the Monoprix M+ wallet, so it is kept apart from the till price.
+PROMO_PATTERNS = [
+    ("nth_off", re.compile(r"-(?P<pct>\d+)\s*% sur le (?P<n>\d+)\D")),
+    ("free", re.compile(r"(?P<a>\d+)\s*\+\s*(?P<b>\d+)\s*offert")),
+    ("cashback_nth", re.compile(r"(?P<pct>\d+)\s*% cagnott\w* sur le (?P<n>\d+)\D")),
+    ("cashback_pct", re.compile(r"(?P<pct>\d+)\s*%\s*cagnott")),
+    ("cashback_fixed", re.compile(r"(?P<eur>\d+(?:[.,]\d+)?)\s*€\s*(?:cagnott|sur votre cagnotte)\D*?(?:dès|achat d\W*)\s*(?P<n>\d+)?")),
+    ("immediate_pct", re.compile(r"-(?P<pct>\d+)\s*%\s*remise imm")),
+    ("immediate_eur", re.compile(r"^-(?P<eur>\d+(?:[.,]\d+)?)\s*€$")),
+]
+CENT = Decimal("0.01")
+
+
+def parse_promotion(x: dict) -> dict:
+    """{'id', 'text', 'type', 'kind', ...numbers} from one API promotion."""
+    text = (x.get("description") or "").split(" - ")[0].strip()
+    out = {"id": x.get("promoId"), "text": text, "type": (x.get("type") or "").lower(), "kind": "other"}
+    for kind, rx in PROMO_PATTERNS:
+        m = rx.search(text)
+        if m:
+            out["kind"] = kind
+            out |= {k: v.replace(",", ".") for k, v in m.groupdict().items() if v}
+            break
+    if out["kind"] == "cashback_fixed":
+        out.setdefault("n", "1")
+    if x.get("requiredProductQuantity"):
+        out["required"] = x["requiredProductQuantity"]
+    return out
+
+
+def promo_trigger(promo: dict) -> int:
+    """Quantity of one product that triggers the promotion once."""
+    kind = promo["kind"]
+    if kind in ("nth_off", "cashback_nth", "cashback_fixed"):
+        return int(promo.get("n", 1))
+    if kind == "free":
+        return int(promo["a"]) + int(promo["b"])
+    return 1
+
+
+def deal(p: dict, qty: int) -> dict:
+    """What `qty` packs of product `p` cost: at the till, back in the M+ wallet, and per unit.
+
+    Lots that mix several products of one promotion are not modelled: the
+    figure is for `qty` packs of this product alone.
+    """
+    price = Decimal(p["price"] or 0)
+    base = price * qty
+    cost = Decimal(p["promo_price"]) * qty if p.get("promo_price") else base
+    cashback = Decimal(0)
+    for pr in p["promotions"]:
+        kind, pct = pr["kind"], Decimal(pr.get("pct", 0)) / 100
+        if kind == "nth_off":
+            cost -= (qty // int(pr["n"])) * price * pct
+        elif kind == "free":
+            cost -= (qty // promo_trigger(pr)) * int(pr["b"]) * price
+        elif kind == "immediate_pct" and not p.get("promo_price"):
+            cost -= base * pct
+        elif kind == "immediate_eur" and not p.get("promo_price"):
+            cost -= Decimal(pr["eur"]) * qty
+        elif kind == "cashback_pct":
+            cashback += cost * pct
+        elif kind == "cashback_nth":
+            cashback += (qty // int(pr["n"])) * price * pct
+        elif kind == "cashback_fixed" and qty >= int(pr["n"]):
+            cashback += Decimal(pr["eur"])
+    net = cost - cashback
+    unit_amount = Decimal(p["unit_amount"]) if p.get("unit_amount") else None
+    triggers = [promo_trigger(pr) for pr in p["promotions"] if pr["kind"] != "other"]
+    return {
+        "qty": qty,
+        "regular_cost": str(base.quantize(CENT, ROUND_HALF_UP)),
+        "cost": str(cost.quantize(CENT, ROUND_HALF_UP)),
+        "cashback": str(cashback.quantize(CENT, ROUND_HALF_UP)),
+        "net": str(net.quantize(CENT, ROUND_HALF_UP)),
+        "saving_pct": int(((1 - net / base) * 100).quantize(Decimal(1), ROUND_HALF_UP)) if base else 0,
+        "unit_net": str((net / (unit_amount * qty)).quantize(CENT, ROUND_HALF_UP)) if unit_amount else None,
+        "unit": p.get("unit"),
+        "deal_qty": max(triggers, default=1),
+    }
+
+
+def deal_text(d: dict) -> str:
+    """'2× 3.86 € net (-25%), 0.97 € cagnottés, 3.51 €/kg'."""
+    parts = [f"{d['qty']}× {d['net']} € net" + (f" (-{d['saving_pct']}%)" if d["saving_pct"] else "")]
+    if d["cashback"] != "0.00":
+        parts.append(f"dont {d['cashback']} € cagnottés")
+    if d["unit_net"]:
+        parts.append(f"{d['unit_net']} €/{d['unit']}")
+    return ", ".join(parts)
+
+
 def normalize_product(p: dict) -> dict:
     unit = p.get("unitPrice") or {}
-    promos = [x.get("description") for x in p.get("promotions") or [] if x.get("description")]
+    price, unit_price = amount(p.get("price")), amount(unit.get("price"))
+    regular = p.get("regular") or {}
     return {
         "id": p.get("productId"),
         "ref": p.get("retailerProductId"),
         "name": p.get("name"),
         "brand": p.get("brand"),
         "pack": p.get("packSizeDescription"),
-        "price": amount(p.get("price")),
-        "unit_price": amount(unit.get("price")),
+        "price": price,
+        "promo_price": amount(p.get("promoPrice")),
+        "unit_price": unit_price,
         "unit": (unit.get("unitName") or "").removeprefix("PER_").lower() or None,
+        # Units (kg, litre, each) in one pack, derived because the API gives no number.
+        "unit_amount": str((Decimal(price) / Decimal(unit_price)).quantize(Decimal("0.001")))
+        if price and unit_price and Decimal(unit_price) else None,
         "available": bool(p.get("available")),
         "in_cart": p.get("quantityInBasket") or 0,
-        "promotions": promos,
+        "promotions": [parse_promotion(x) for x in p.get("promotions") or [] if x.get("description")],
+        "usual_quantity": regular.get("quantity"),
+        "frequency": regular.get("frequency"),
+        "last_bought": (p.get("favorite") or {}).get("lastBought"),
+        "category_path": p.get("categoryPath") or [],
         "url": f"{BASE}/products/{p.get('retailerProductId')}" if p.get("retailerProductId") else None,
     }
 
 
+def promo_text(r: dict) -> str:
+    return " | ".join(x["text"] for x in r["promotions"])
+
+
 def product_line(r: dict) -> str:
     unit = f"{r['unit_price']} €/{r['unit']}" if r["unit_price"] else ""
+    price = euros(r["price"]) + (f" → {r['promo_price']} €" if r.get("promo_price") else "")
     flags = ("" if r["available"] else "UNAVAILABLE ") + (f"in-cart:{r['in_cart']} " if r["in_cart"] else "")
-    promo = " | ".join(r["promotions"])
-    return f"{euros(r['price'])}\t{unit}\t{r['name']}\t{flags.strip()}\t{promo}\t{r['ref']}\t{r['id']}"
+    return f"{price}\t{unit}\t{r['name']}\t{flags.strip()}\t{promo_text(r)}\t{r['ref']}\t{r['id']}"
 
 
 def page_products(body: dict) -> list[dict]:
-    """Products of a product-page answer, deduplicated across its groups, in page order."""
+    """Products of a product-page answer, deduplicated across its groups, in page order.
+
+    Undecorated entries (the API decorates a few per page) come back as
+    `{"id": …, "name": None}` for `fetch_pages` to decorate.
+    """
     out, seen = [], set()
     for g in body.get("productGroups") or []:
         items = g.get("decoratedProducts") or [x.get("product") or x for x in g.get("products") or []]
@@ -303,8 +433,9 @@ def page_products(body: dict) -> list[dict]:
 def fetch_pages(client: Monoprix, path: str, params: dict, limit: int | None) -> list[dict]:
     """Follow `metadata.nextPageToken` until the page set ends or `limit` products are in hand."""
     out, seen, token = [], set(), None
+    size = min(limit or PAGE_SIZE, PAGE_SIZE)
     for _ in range(MAX_PAGES):
-        q = params | {"tag": "web", "maxPageSize": PAGE_SIZE, "maxProductsToDecorate": PAGE_SIZE}
+        q = params | {"tag": "web", "maxPageSize": size, "maxProductsToDecorate": size}
         if token:
             q["pageToken"] = token
         body = client.get(path, q)
@@ -314,8 +445,17 @@ def fetch_pages(client: Monoprix, path: str, params: dict, limit: int | None) ->
                 out.append(p)
         token = (body.get("metadata") or {}).get("nextPageToken")
         if not token or (limit and len(out) >= limit):
-            return out[:limit]
+            return fill_undecorated(client, out[:limit])
     raise click.ClickException(f"More than {MAX_PAGES} pages; narrow the query or pass --limit.")
+
+
+def fill_undecorated(client: Monoprix, rows: list[dict]) -> list[dict]:
+    """Decorate the rows a page left bare (regulars decorates only 10 of 300)."""
+    bare = [r["id"] for r in rows if r["name"] is None]
+    found: dict[str, dict] = {}
+    for i in range(0, len(bare), DECORATE_BATCH):
+        found |= decorate(client, bare[i:i + DECORATE_BATCH])
+    return [found[r["id"]] | {"group": r.get("group")} if r["id"] in found else r for r in rows]
 
 
 def search(client: Monoprix, term: str, limit: int) -> list[dict]:
@@ -673,6 +813,409 @@ def clear(client: Monoprix, yes, as_json):
     if not current:
         return emit({"applied": False, "changes": []}, as_json, lambda _: click.echo("cart already empty"))
     change_cart(client, current, "set", yes, as_json)
+
+
+# --------------------------------------------------------------------------- #
+# Habits: usual products, order history
+# --------------------------------------------------------------------------- #
+# Frequencies seen on `regular` products; an unknown one is reported, never guessed.
+FREQUENCY_DAYS = {"WEEKLY": 7, "FORTNIGHTLY": 14, "MONTHLY": 30}
+REGULARS_PATH = "/api/webproductpagews/v5/product-pages/regulars"
+
+
+def due_date(r: dict) -> str | None:
+    """Last purchase + usual frequency (YYYY-MM-DD), or None when either is unknown."""
+    days = FREQUENCY_DAYS.get(r.get("frequency") or "")
+    if not (days and r.get("last_bought")):
+        return None
+    bought = datetime.fromisoformat(r["last_bought"].replace("Z", "+00:00"))
+    return (bought + timedelta(days=days)).date().isoformat()
+
+
+def usual_products(client: Monoprix) -> list[dict]:
+    """Products the site flags as bought regularly, with quantity, frequency and due date."""
+    rows = [r for r in fetch_pages(client, REGULARS_PATH, {}, None) if r["frequency"]]
+    for r in rows:
+        r["due"] = due_date(r)
+        r["deal"] = deal(r, r["usual_quantity"] or 1)
+    return rows
+
+
+def fetch_orders(client: Monoprix) -> list[dict]:
+    """Every past and pending order, newest first (the site keeps three years)."""
+    out, token = [], None
+    for _ in range(MAX_PAGES):
+        body = client.get("/api/order/v6/orders", {"pageToken": token} if token else None)
+        orders = (body.get("entities") or {}).get("order") or {}
+        for oid in body.get("result") or []:
+            o = orders.get(oid) or {}
+            totals, dates = o.get("orderTotals") or {}, o.get("dates") or {}
+            out.append({"id": oid, "status": o.get("status"), "delivery": dates.get("deliveryStartDate"),
+                        "items": o.get("totalItems"), "total": amount(totals.get("totalPrice")),
+                        "savings": amount(totals.get("totalSavings"))})
+        token = body.get("nextPageToken")
+        if not token:
+            return sorted(out, key=lambda o: (o["delivery"] or "", o["id"]), reverse=True)
+    raise click.ClickException(f"Orders exceed {MAX_PAGES} pages; refusing a partial list.")
+
+
+def order_lines(client: Monoprix, order_id: str) -> list[dict]:
+    """The products and quantities of one order, decorated with today's catalogue data."""
+    if not re.fullmatch(r"\d+", order_id):
+        raise click.BadParameter(f"{order_id!r} is not an order id; list them with `monoprix orders`.")
+    body = client.get(f"/api/order/v6/orders/{order_id}/decorated",
+                      not_found=f"no order {order_id}; list them with `monoprix orders`.")
+    order = ((body.get("entities") or {}).get("order") or {}).get(order_id) or {}
+    items = order.get("items") or []
+    products = decorate(client, [i["product"] for i in items])
+    return [products.get(i["product"], {"id": i["product"], "name": None, "ref": None})
+            | {"quantity": i.get("quantity")} for i in items]
+
+
+# --------------------------------------------------------------------------- #
+# Promotions and alternatives
+# --------------------------------------------------------------------------- #
+PROMOTIONS_PATH = "/api/webproductpagews/v6/product-pages/promotions"
+# Folded forms (see `fold`): "sans" → "san".
+STOPWORDS = {"a", "au", "aux", "de", "des", "du", "d", "en", "et", "la", "le", "les", "l", "pour", "san", "avec", "un",
+             "une", "par"}
+SUB_BRANDS = {"gourmet", "bio", "monoprix"}
+# Extra one-word searches when the two-word query finds too few competitors.
+FALLBACK_SEARCHES = 2
+
+
+def fold(word: str) -> str:
+    """Comparable form of a word: lowercase, no accent, no elision, no plural mark."""
+    # NFKD does not split the œ/æ ligatures.
+    w = word.lower().replace("œ", "oe").replace("æ", "ae")
+    w = unicodedata.normalize("NFKD", w).encode("ascii", "ignore").decode()
+    w = re.sub(r"^[dl]'|[^a-z]", "", w.replace("’", "'"))
+    return w[:-1] if len(w) > 3 and w[-1] in "sx" else w
+
+
+def name_words(r: dict) -> list[str]:
+    """Meaningful words of a product name, in order: no brand, sub-brand, size or stopword."""
+    brand = {fold(w) for w in (r.get("brand") or "").split()}
+    out = []
+    for w in (r.get("name") or "").split(",")[0].split():
+        f = fold(w)
+        if f and not re.search(r"\d", w) and f not in brand and f not in SUB_BRANDS and f not in STOPWORDS and f not in out:
+            out.append(f)
+    return out
+
+
+def search_query(r: dict) -> str:
+    """A short generic query for a product's kind: 'Monoprix Pain de mie complet 550g' → 'Pain de mie'.
+
+    The search engine matches every word, so a full product name finds only
+    itself; two meaningful words find its competitors.
+    """
+    brand = {fold(w) for w in (r.get("brand") or "").split()}
+    words = [w for w in (r.get("name") or "").split(",")[0].split() if not re.search(r"\d", w)]
+    while words and (fold(words[0]) in brand or fold(words[0]) in SUB_BRANDS):
+        words = words[1:]
+    out, meaningful = [], 0
+    for w in words:
+        out.append(w)
+        if fold(w) not in STOPWORDS:
+            meaningful += 1
+        if meaningful == 2:
+            break
+    return " ".join(out)
+
+
+def alternatives(client: Monoprix, usual: dict, qty: int, query: str | None, limit: int) -> dict:
+    """The usual product and same-unit competitors, each priced for the same amount of goods.
+
+    Without `query`, a competitor must share two meaningful name words with
+    the usual product (one for a one-word name); when that leaves fewer than
+    three, each remaining word is searched alone and must appear in the name.
+    Each competitor's quantity is the pack count closest to `qty` packs of the
+    usual product; `with_promo` prices the quantity that triggers its offer
+    when that is more.
+    """
+    ref_deal = deal(usual, qty)
+    amount_needed = Decimal(usual["unit_amount"] or 0) * qty
+    words = name_words(usual)
+    first = query or search_query(usual)
+    plans = [(first, None if query else min(2, len(words)), None)]
+    found: dict[str, dict] = {}
+    for q, need, word in plans:
+        for c in search(client, q, limit):
+            cw = set(name_words(c))
+            if c["id"] == usual["id"] or c["id"] in found or c["unit"] != usual["unit"] or not c["available"] \
+                    or not c["unit_amount"] or (need and len(cw & set(words)) < need) or (word and word not in cw):
+                continue
+            n = max(1, int((amount_needed / Decimal(c["unit_amount"])).to_integral_value(ROUND_HALF_UP))) \
+                if amount_needed else qty
+            d = deal(c, n)
+            found[c["id"]] = c | {"deal": d, "with_promo": deal(c, d["deal_qty"]) if d["deal_qty"] > n else None,
+                                  "shared_words": len(cw & set(words))}
+        if q == first and not query and len(found) < 3:
+            used = {fold(w) for w in first.split()}
+            plans += [(w, None, w) for w in words if w not in used][:FALLBACK_SEARCHES]
+    key = lambda r: Decimal((r["with_promo"] or r["deal"])["unit_net"] or "1e9")  # noqa: E731
+    return {"usual": usual | {"deal": ref_deal}, "query": " | ".join(q for q, _, _ in plans),
+            "alternatives": sorted(found.values(), key=key)}
+
+
+def cheaper_on_promo(result: dict, top: int) -> list[dict]:
+    """Promoted alternatives whose net unit price beats the usual product's."""
+    usual_unit = Decimal(result["usual"]["deal"]["unit_net"] or "0")
+    out = []
+    for r in result["alternatives"]:
+        d = r["with_promo"] or r["deal"]
+        if r["promotions"] and d["unit_net"] and usual_unit and Decimal(d["unit_net"]) < usual_unit:
+            saving = (usual_unit - Decimal(d["unit_net"])) * Decimal(r["unit_amount"]) * d["qty"]
+            out.append(r | {"saving_vs_usual": str(saving.quantize(CENT, ROUND_HALF_UP))})
+    return out[:top]
+
+
+def promo_categories(body: dict) -> list[dict]:
+    return [{"id": c.get("categoryId"), "name": c.get("name"), "count": c.get("productCount")}
+            for c in (body.get("additionalPageInfo") or {}).get("categories") or []]
+
+
+def resolve_category(client: Monoprix, path: list[str]) -> tuple[str | None, list[dict]]:
+    """Category id for a path of names or ids ('Pain et Viennoiserie' 'Pain de mie'), and its subcategories."""
+    cat_id = None
+    params = {"tag": "web", "maxPageSize": 1, "maxProductsToDecorate": 1, "includeAdditionalPageInfo": "true"}
+    cats = promo_categories(client.get(PROMOTIONS_PATH, params))
+    for part in path:
+        exact = [c for c in cats if part in (c["id"], c["name"]) or part.lower() == (c["name"] or "").lower()]
+        hits = exact or [c for c in cats if part.lower() in (c["name"] or "").lower()]
+        if len(hits) != 1:
+            names = ", ".join(f"{c['name']!r}" for c in (hits or cats))
+            raise click.BadParameter(f"category {part!r} matches {len(hits)}; pick one of: {names}")
+        cat_id = hits[0]["id"]
+        cats = promo_categories(client.get(PROMOTIONS_PATH, params | {"categoryId": cat_id}))
+    return cat_id, cats
+
+
+def promotions(client: Monoprix, category: str | None, favorites: bool, limit: int | None) -> list[dict]:
+    params = {"categoryId": category} if category else {}
+    if favorites:
+        params["filters"] = "boolean=favoritesOnly"
+    rows = fetch_pages(client, PROMOTIONS_PATH, params, limit)
+    for r in rows:
+        r["deal"] = deal(r, deal(r, 1)["deal_qty"])
+    return rows
+
+
+def deal_line(r: dict) -> str:
+    return (f"{deal_text(r['deal'])}\t{r['name']}\t{euros(r['price'])}\t{promo_text(r)}"
+            f"\t{r['ref']}")
+
+
+# --------------------------------------------------------------------------- #
+# Commands: habits, promotions, comparison
+# --------------------------------------------------------------------------- #
+@cli.command(epilog="\b\nExamples:\n  monoprix usual\n  monoprix usual --due\n  monoprix usual --due --horizon 3 --refs\n  monoprix add $(monoprix usual --due --refs) --yes")
+@click.option("--due", is_flag=True, help="Only products whose usual interval since the last purchase has elapsed.")
+@click.option("--horizon", type=int, default=0, show_default=True, help="With --due: also those due within N days.")
+@click.option("--refs", is_flag=True, help="Print `REF:QTY` words for `monoprix add`.")
+@JSON_OPT
+@PRETTY_OPT
+@click.pass_obj
+def usual(client: Monoprix, due, horizon, refs, as_json, pretty):
+    """What this account buys regularly: usual quantity, frequency, last purchase, due date, current offer."""
+    rows = usual_products(client)
+    if due:
+        limit_day = (datetime.now(UTC) + timedelta(days=horizon)).date().isoformat()
+        rows = [r for r in rows if r["due"] and r["due"] <= limit_day]
+    rows.sort(key=lambda r: (r["due"] or "9999", (r["name"] or "").lower()))
+    if refs:
+        return click.echo(" ".join(f"{r['ref']}:{r['usual_quantity'] or 1}" for r in rows))
+    if pretty:
+        from rich.console import Console
+        from rich.table import Table
+
+        t = Table(title="Produits habituels")
+        cells = [(str(r["usual_quantity"]), (r["frequency"] or "").lower(), (r["last_bought"] or "")[:10],
+                  r["due"] or "", r["name"] or "", euros(r["price"]), promo_text(r), r["ref"]) for r in rows]
+        for n, label in enumerate(["Qté", "Fréquence", "Dernier achat", "À racheter", "Produit", "Prix", "Promo", "Réf"]):
+            t.add_column(label, min_width=max([len(label)] + [len(c[n]) for c in cells]))
+        for c in cells:
+            t.add_row(*c)
+        return Console().print(t, crop=False)
+    emit(rows, as_json, lambda rs: [click.echo(
+        f"{r['usual_quantity']}×\t{(r['frequency'] or '').lower()}\tlast {(r['last_bought'] or '')[:10]}"
+        f"\tdue {r['due'] or '?'}\t{r['name']}\t{euros(r['price'])}\t{promo_text(r)}\t{r['ref']}") for r in rs])
+
+
+@cli.command(epilog="\b\nExamples:\n  monoprix orders\n  monoprix orders --json")
+@click.option("--limit", type=int, default=None, help="Show at most N orders.")
+@JSON_OPT
+@PRETTY_OPT
+@click.pass_obj
+def orders(client: Monoprix, limit, as_json, pretty):
+    """Past and pending orders, newest first."""
+    rows = fetch_orders(client)[:limit]
+    if pretty:
+        from rich.console import Console
+        from rich.table import Table
+
+        t = Table(title="Commandes")
+        cells = [((r["delivery"] or "")[:16].replace("T", " "), r["status"] or "", str(r["items"]), euros(r["total"]),
+                  euros(r["savings"]), r["id"]) for r in rows]
+        for n, label in enumerate(["Livraison", "Statut", "Articles", "Total", "Économies", "Commande"]):
+            t.add_column(label, min_width=max([len(label)] + [len(c[n]) for c in cells]))
+        for c in cells:
+            t.add_row(*c)
+        return Console().print(t, crop=False)
+    emit(rows, as_json, lambda rs: [click.echo(
+        f"{r['delivery']}\t{r['status']}\t{r['items']} items\t{euros(r['total'])}\t{r['id']}") for r in rs])
+
+
+@cli.command(epilog="\b\nExamples:\n  monoprix order 1000000000001\n  monoprix order 1000000000001 --refs\n  monoprix add $(monoprix order 1000000000001 --refs) --yes")
+@click.argument("order_id")
+@click.option("--refs", is_flag=True, help="Print `REF:QTY` words for `monoprix add` (re-order).")
+@JSON_OPT
+@click.pass_obj
+def order(client: Monoprix, order_id, refs, as_json):
+    """The products of one order, with today's price and offers."""
+    rows = order_lines(client, order_id)
+    if refs:
+        return click.echo(" ".join(f"{r['ref']}:{r['quantity']}" for r in rows if r.get("ref") and r.get("available")))
+    emit(rows, as_json, lambda rs: [click.echo(f"{r['quantity']}×\t{product_line(r)}") for r in rs])
+
+
+@cli.command(epilog="\b\nExamples:\n  monoprix history\n  monoprix history --json")
+@click.option("--limit", type=int, default=None, help="Show at most N products.")
+@JSON_OPT
+@click.pass_obj
+def history(client: Monoprix, limit, as_json):
+    """Every product ever ordered: in how many orders, total and average quantity, last order date."""
+    stats: dict[str, dict] = {}
+    for o in fetch_orders(client):
+        if o["status"] in ("CANCELLED",):
+            continue
+        for line in order_lines(client, o["id"]):
+            s = stats.setdefault(line["id"], line | {"orders": 0, "total_quantity": 0, "last_order": o["delivery"]})
+            s["orders"] += 1
+            s["total_quantity"] += line["quantity"] or 0
+    rows = sorted(stats.values(), key=lambda r: (-r["orders"], -r["total_quantity"], (r["name"] or "").lower()))[:limit]
+    for r in rows:
+        r["avg_quantity"] = round(r["total_quantity"] / r["orders"], 1)
+        r.pop("quantity", None)
+    emit(rows, as_json, lambda rs: [click.echo(
+        f"{r['orders']} orders\t{r['total_quantity']} total\tavg {r['avg_quantity']}\tlast {(r['last_order'] or '')[:10]}"
+        f"\t{r['name']}\t{euros(r['price'])}\t{promo_text(r)}\t{r['ref']}") for r in rs])
+
+
+@cli.command("promotions", epilog="\b\nExamples:\n  monoprix promotions --categories\n  monoprix promotions --category 'Pain et Viennoiserie' --categories\n  monoprix promotions --category 'Pain et Viennoiserie' --category 'Pain de mie'\n  monoprix promotions --favorites\n  monoprix promotions --category Epicerie --best --limit 20 --json")
+@click.option("--category", "category_path", multiple=True,
+              help="Category name or id; repeat to go down the tree (names from --categories).")
+@click.option("--categories", "list_categories", is_flag=True, help="List the (sub)categories with their promotion counts.")
+@click.option("--favorites", is_flag=True, help="Only products among this account's favourites.")
+@click.option("--kind", type=click.Choice(["immediate", "lot", "cashback"]), help="immediate: price cut; lot: 2nd at -x% / x+1 free; cashback: M+ wallet.")
+@click.option("--match", help="Keep products whose name contains this text (client-side).")
+@click.option("--best", is_flag=True, help="Sort by saving percentage, biggest first.")
+@click.option("--limit", type=click.IntRange(1, 2000), default=50, show_default=True, help="Show at most N products.")
+@JSON_OPT
+@PRETTY_OPT
+@click.pass_obj
+def promotions_cmd(client: Monoprix, category_path, list_categories, favorites, kind, match, best, limit, as_json, pretty):
+    """Products on offer now, each with what its offer really costs (till and M+ cashback)."""
+    cat_id, subcats = resolve_category(client, list(category_path))
+    if list_categories:
+        return emit(subcats, as_json, lambda cs: [click.echo(f"{c['count']}\t{c['name']}\t{c['id']}") for c in cs])
+    filtered = bool(kind or match or best)
+    rows = promotions(client, cat_id, favorites, None if filtered else limit)
+    kinds = {"immediate": ("immediate_pct", "immediate_eur"), "lot": ("nth_off", "free"),
+             "cashback": ("cashback_pct", "cashback_nth", "cashback_fixed")}
+    if kind:
+        rows = [r for r in rows if any(p["kind"] in kinds[kind] for p in r["promotions"])]
+    if match:
+        rows = [r for r in rows if match.lower() in (r["name"] or "").lower()]
+    if best:
+        rows.sort(key=lambda r: (-r["deal"]["saving_pct"], r["name"] or ""))
+    rows = rows[:limit]
+    if pretty:
+        return pretty_deals(rows, "Promotions")
+    emit(rows, as_json, lambda rs: [click.echo(deal_line(r)) for r in rs])
+
+
+def pretty_deals(rows: list[dict], title: str) -> None:
+    from rich.console import Console
+    from rich.table import Table
+
+    t = Table(title=title)
+    cells = [(f"-{r['deal']['saving_pct']}%", f"{r['deal']['qty']}× {r['deal']['net']} €",
+              f"{r['deal']['unit_net']}/{r['unit']}" if r["deal"]["unit_net"] else "", r["name"] or "",
+              promo_text(r), r["ref"]) for r in rows]
+    for n, label in enumerate(["Remise", "Net", "€/unité net", "Produit", "Offre", "Réf"]):
+        t.add_column(label, min_width=max([len(label)] + [len(c[n]) for c in cells]), justify="right" if n < 3 else "left")
+    for c in cells:
+        t.add_row(*c)
+    Console().print(t, crop=False)
+
+
+@cli.command(epilog="\b\nExamples:\n  monoprix compare MPX_875909\n  monoprix compare MPX_875909 --qty 2 --query 'lait demi écrémé'\n  monoprix compare MPX_875909 --json")
+@click.argument("product")
+@click.option("--qty", type=int, help="Packs of this product you would buy (default: your usual quantity, else 1).")
+@click.option("--query", help="Search used to find competitors (default: two words of the name).")
+@click.option("--limit", type=click.IntRange(1, 100), default=30, show_default=True, help="Search results to consider.")
+@JSON_OPT
+@click.pass_obj
+def compare(client: Monoprix, product, qty, query, limit, as_json):
+    """Price a product against same-unit competitors for the same amount, offers and cashback included."""
+    pid = resolve_product_id(client, product)
+    base = decorate(client, [pid])[pid]
+    res = alternatives(client, base, qty or base["usual_quantity"] or 1, query, limit)
+
+    def render(r):
+        u = r["usual"]
+        click.echo(f"usual\t{deal_text(u['deal'])}\t{u['name']}\t{promo_text(u)}\t{u['ref']}")
+        click.echo(f"# query: {r['query']}")
+        for a in r["alternatives"]:
+            promo = f"\tor {deal_text(a['with_promo'])}" if a["with_promo"] else ""
+            click.echo(f"{deal_text(a['deal'])}{promo}\t{a['name']}\t{promo_text(a)}\t{a['ref']}")
+    emit(res, as_json, render)
+
+
+@cli.command(epilog="\b\nExamples:\n  monoprix deals\n  monoprix deals --due --horizon 3\n  monoprix deals --products MPX_875909 MPX_2008202 --json")
+@click.option("--due", is_flag=True, help="Only usual products due for re-purchase.")
+@click.option("--horizon", type=int, default=0, show_default=True, help="With --due: also those due within N days.")
+@click.option("--products", "refs", multiple=True, help="Check these products instead of the usual ones (repeat or space-separate).")
+@click.option("--top", type=int, default=3, show_default=True, help="Cheaper promoted alternatives kept per product.")
+@click.option("--limit", type=click.IntRange(1, 100), default=24, show_default=True, help="Search results considered per product.")
+@JSON_OPT
+@click.pass_obj
+def deals(client: Monoprix, due, horizon, refs, top, limit, as_json):
+    """For each usual product: its own offer at your usual quantity, and promoted competitors that end up cheaper."""
+    if refs:
+        ids = [resolve_product_id(client, r) for spec in refs for r in spec.split()]
+        products = decorate(client, ids)
+        items = [products[i] for i in ids if i in products]
+    else:
+        items = usual_products(client)
+        if due:
+            limit_day = (datetime.now(UTC) + timedelta(days=horizon)).date().isoformat()
+            items = [r for r in items if r.get("due") and r["due"] <= limit_day]
+    out = []
+    for it in items:
+        qty = it.get("usual_quantity") or 1
+        res = alternatives(client, it, qty, None, limit)
+        own = res["usual"]["deal"]
+        own_promo = deal(it, own["deal_qty"]) if it["promotions"] and own["deal_qty"] > qty else None
+        cheaper = cheaper_on_promo(res, top)
+        if it["promotions"] or cheaper:
+            out.append({"usual": res["usual"] | {"with_promo": own_promo}, "query": res["query"], "cheaper": cheaper})
+    log.info("%d of %d products have an offer worth a look", len(out), len(items))
+
+    def render(rows):
+        for r in rows:
+            u = r["usual"]
+            line = f"usual\t{u['deal']['qty']}× {u['name']}\t{deal_text(u['deal'])}\t{promo_text(u)}\t{u['ref']}"
+            if u["with_promo"]:
+                line += f"\tor {deal_text(u['with_promo'])}"
+            click.echo(line)
+            for a in r["cheaper"]:
+                d = a["with_promo"] or a["deal"]
+                click.echo(f"  cheaper\t-{a['saving_vs_usual']} €\t{d['qty']}× {a['name']}\t{deal_text(d)}"
+                           f"\t{promo_text(a)}\t{a['ref']}")
+    emit(out, as_json, render)
 
 
 if __name__ == "__main__":

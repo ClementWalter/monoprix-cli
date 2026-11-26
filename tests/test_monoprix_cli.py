@@ -21,8 +21,10 @@ import hashlib
 import importlib.machinery
 import importlib.util
 import json
+import os
 import sqlite3
 import sys
+from decimal import Decimal
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -38,6 +40,7 @@ EGGS = "00000000-0000-0000-0000-000000000002"
 
 @pytest.fixture(scope="module")
 def m():
+    os.environ["MONOPRIX_MIN_INTERVAL"] = "0"
     path = Path(__file__).resolve().parents[1] / "monoprix_cli.py"
     loader = importlib.machinery.SourceFileLoader("monoprix_cli", str(path))
     spec = importlib.util.spec_from_loader(loader.name, loader)
@@ -236,7 +239,16 @@ def test_normalize_product_unit(m):
 
 
 def test_normalize_product_promotions(m):
-    assert m.normalize_product(MILK_P)["promotions"] == ["-50% sur le 2ème"]
+    assert m.normalize_product(MILK_P)["promotions"][0]["kind"] == "nth_off"
+
+
+def test_normalize_product_unit_amount(m):
+    assert m.normalize_product(product(MILK, "MPX_1", "Lait 6x1L", "6.48") | {
+        "unitPrice": {"price": {"amount": "1.08"}, "unitName": "PER_LITRE"}})["unit_amount"] == "6.000"
+
+
+def test_normalize_product_usual_quantity(m):
+    assert m.normalize_product(MILK_P | {"regular": {"quantity": 2, "frequency": "WEEKLY"}})["usual_quantity"] == 2
 
 
 def test_page_products_deduplicates_across_groups(m):
@@ -370,6 +382,225 @@ def test_add_json_reports_plan(invoke):
 def test_clear_empty_cart(invoke, stub):
     stub.routes[("GET", "/api/cart/v1/carts/active")] = Resp(200, cart_body([]))
     assert "already empty" in invoke("clear", "--yes").output
+
+
+# --------------------------------------------------------------------------- #
+# Promotions engine
+# --------------------------------------------------------------------------- #
+@pytest.mark.parametrize("text,kind", [
+    ("-50% sur le 2ème produit - Cliquez ici pour composer votre lot", "nth_off"),
+    ("2 +1 offert - Cliquez ici pour composer votre lot", "free"),
+    ("30% cagnottés", "cashback_pct"),
+    ("-34%  cagnottés", "cashback_pct"),
+    ("50% cagnotté sur le 2ème produit - Cliquez ici", "cashback_nth"),
+    ("Rien que pour vous : 0,60€ cagnottés dès 1 produit - Cliquez ici", "cashback_fixed"),
+    ("-30% remise immédiate", "immediate_pct"),
+    ("-5€", "immediate_eur"),
+    ("Offre du moment", "other"),
+])
+def test_parse_promotion_kind(m, text, kind):
+    assert m.parse_promotion({"description": text})["kind"] == kind
+
+
+def test_parse_promotion_drops_call_to_action(m):
+    assert m.parse_promotion({"description": "2 +1 offert - Cliquez ici"})["text"] == "2 +1 offert"
+
+
+def test_parse_promotion_decimal_comma(m):
+    assert m.parse_promotion({"description": "Rien que pour vous : 0,60€ cagnottés dès 1 produit"})["eur"] == "0.60"
+
+
+@pytest.fixture
+def promo(m):
+    def make(price, texts, promo_price=None, unit_price=None):
+        return {"price": price, "promo_price": promo_price, "unit": "1kg",
+                "unit_amount": str((Decimal(price) / Decimal(unit_price)).quantize(Decimal("0.001"))) if unit_price else None,
+                "promotions": [m.parse_promotion({"description": t}) for t in texts]}
+    return make
+
+
+@pytest.mark.parametrize("texts,qty,net", [
+    (["-50% sur le 2ème produit"], 1, "2.00"),
+    (["-50% sur le 2ème produit"], 2, "3.00"),
+    (["-50% sur le 2ème produit"], 3, "5.00"),
+    (["2 +1 offert"], 3, "4.00"),
+    (["2 +1 offert"], 2, "4.00"),
+    (["30% cagnottés"], 1, "1.40"),
+    (["50% cagnotté sur le 2ème produit"], 2, "3.00"),
+    (["Rien que pour vous : 0,60€ cagnottés dès 1 produit"], 2, "3.40"),
+    (["-25% remise immédiate"], 2, "3.00"),
+    (["-1€"], 2, "2.00"),
+    ([], 2, "4.00"),
+])
+def test_deal_net(m, promo, texts, qty, net):
+    assert m.deal(promo("2.00", texts), qty)["net"] == net
+
+
+def test_deal_promo_price_wins(m, promo):
+    assert m.deal(promo("3.69", ["-30% remise immédiate"], promo_price="2.58"), 1)["net"] == "2.58"
+
+
+def test_deal_cashback_apart_from_till(m, promo):
+    assert m.deal(promo("2.00", ["30% cagnottés"]), 1)["cost"] == "2.00"
+
+
+def test_deal_unit_net(m, promo):
+    assert m.deal(promo("2.00", ["-50% sur le 2ème produit"], unit_price="4.00"), 2)["unit_net"] == "3.00"
+
+
+@pytest.mark.parametrize("texts,deal_qty", [(["-50% sur le 2ème produit"], 2), (["2 +1 offert"], 3), ([], 1)])
+def test_deal_qty(m, promo, texts, deal_qty):
+    assert m.deal(promo("2.00", texts), 1)["deal_qty"] == deal_qty
+
+
+def test_deal_text(m, promo):
+    assert m.deal_text(m.deal(promo("2.00", ["-50% sur le 2ème produit"], unit_price="4.00"), 2)) == \
+        "2× 3.00 € net (-25%), 3.00 €/1kg"
+
+
+# --------------------------------------------------------------------------- #
+# Habits and alternatives
+# --------------------------------------------------------------------------- #
+@pytest.mark.parametrize("name,brand,query", [
+    ("Monoprix Pain de mie complet 550g", "Monoprix", "Pain de mie"),
+    ("Monoprix Gourmet Café Moulu Du Costa Rica, Aromatique", "Monoprix", "Café Moulu"),
+    ("Monoprix Yaourt à la Grecque Nature 450g", "Monoprix", "Yaourt à la Grecque"),
+    ("Monoprix Endive x5", "Monoprix", "Endive"),
+    ("Lotus Papier Toilette Xxl x6", "Lotus", "Papier Toilette"),
+])
+def test_search_query(m, name, brand, query):
+    assert m.search_query({"name": name, "brand": brand}) == query
+
+
+def test_name_words_fold_accents_and_plurals(m):
+    assert m.name_words({"name": "Monoprix Œufs Frais Élevés", "brand": "Monoprix"}) == ["oeuf", "frai", "eleve"]
+
+
+@pytest.mark.parametrize("freq,due", [("WEEKLY", "2026-01-08"), ("FORTNIGHTLY", "2026-01-15"), ("MONTHLY", "2026-01-31"),
+                                      ("UNKNOWN", None)])
+def test_due_date(m, freq, due):
+    assert m.due_date({"frequency": freq, "last_bought": "2026-01-01T10:00:00Z"}) == due
+
+
+HARRYS = product("00000000-0000-0000-0000-000000000003", "MPX_3", "Harrys Pain de mie nature 500g", "2.00",
+                 promos=["-50% sur le 2ème produit"]) | {
+    "unitPrice": {"price": {"amount": "4.00"}, "unitName": "PER_1KG"}}
+USUAL_BREAD = product("00000000-0000-0000-0000-000000000004", "MPX_4", "Monoprix Pain de mie complet 500g", "1.80") | {
+    "unitPrice": {"price": {"amount": "3.60"}, "unitName": "PER_1KG"}, "regular": {"quantity": 2, "frequency": "WEEKLY"},
+    "favorite": {"lastBought": "2026-01-01T10:00:00Z"}}
+CAKE = product("00000000-0000-0000-0000-000000000005", "MPX_5", "Brioche tranchée 500g", "1.00",
+               promos=["-50% sur le 2ème produit"]) | {"unitPrice": {"price": {"amount": "2.00"}, "unitName": "PER_1KG"}}
+
+
+@pytest.fixture
+def bread_stub(stub):
+    stub.routes[("GET", "/api/webproductpagews/v6/product-pages/search")] = lambda params, _: Resp(200, {
+        "productGroups": [{"type": "cluster", "decoratedProducts": [USUAL_BREAD, HARRYS, CAKE]}], "metadata": {}})
+    stub.routes[("GET", "/api/webproductpagews/v5/product-pages/regulars")] = Resp(200, {
+        "productGroups": [{"type": "regular", "products": [{"productId": USUAL_BREAD["productId"]}]}]})
+    stub.routes[("PUT", "/api/webproductpagews/v6/products")] = lambda _, ids: Resp(
+        200, {"products": [p for p in (USUAL_BREAD, HARRYS, CAKE, MILK_P) if p["productId"] in ids]})
+    return stub
+
+
+def test_alternatives_need_shared_words(m, bread_stub):
+    client = m.Monoprix(bread_stub)
+    client._loaded, client._state = True, {"csrf": {"token": "t"}}
+    res = m.alternatives(client, m.normalize_product(USUAL_BREAD), 2, None, 10)
+    assert [a["ref"] for a in res["alternatives"]] == ["MPX_3"]
+
+
+def test_cheaper_on_promo_saving(m, bread_stub):
+    client = m.Monoprix(bread_stub)
+    client._loaded, client._state = True, {"csrf": {"token": "t"}}
+    usual_p = m.normalize_product(USUAL_BREAD) | {"unit_price": "4.00", "price": "2.00", "unit_amount": "0.500"}
+    res = m.alternatives(client, usual_p, 2, None, 10)
+    # Usual: 2 × 2.00 = 4.00 €/kg; Harrys 2 for 3.00 € = 3.00 €/kg, 1 kg bought → 1.00 € saved.
+    assert m.cheaper_on_promo(res, 3)[0]["saving_vs_usual"] == "1.00"
+
+
+def test_usual_fills_undecorated_regulars(invoke, bread_stub):
+    assert json.loads(invoke("usual", "--json").output)[0]["name"] == "Monoprix Pain de mie complet 500g"
+
+
+def test_usual_refs(invoke, bread_stub):
+    assert invoke("usual", "--refs").output.strip() == "MPX_4:2"
+
+
+def test_usual_due_horizon_filters(invoke, bread_stub):
+    assert json.loads(invoke("usual", "--due", "--json").output)[0]["due"] == "2026-01-08"
+
+
+def test_deals_lists_cheaper_promo(invoke, bread_stub):
+    rows = json.loads(invoke("deals", "--json").output)
+    assert rows[0]["cheaper"][0]["ref"] == "MPX_3"
+
+
+def test_compare_json(invoke, bread_stub):
+    assert json.loads(invoke("compare", "MPX_1", "--query", "pain de mie", "--json").output)["query"] == "pain de mie"
+
+
+def promo_page(params, _):
+    cats = [{"categoryId": "cat-bread", "name": "Pain et Viennoiserie", "productCount": 2},
+            {"categoryId": "cat-sweet", "name": "Epicerie Sucrée", "productCount": 9}]
+    if params.get("categoryId") == "cat-bread":
+        cats = [{"categoryId": "cat-mie", "name": "Pain de mie", "productCount": 2}]
+    return Resp(200, {"productGroups": [{"type": "promo", "decoratedProducts": [HARRYS, CAKE]}],
+                      "metadata": {}, "additionalPageInfo": {"categories": cats}})
+
+
+def test_promotions_categories(invoke, stub):
+    stub.routes[("GET", "/api/webproductpagews/v6/product-pages/promotions")] = promo_page
+    assert "Pain de mie" in invoke("promotions", "--category", "pain et", "--categories").output
+
+
+def test_promotions_ambiguous_category(invoke, stub):
+    stub.routes[("GET", "/api/webproductpagews/v6/product-pages/promotions")] = promo_page
+    assert "matches 0" in invoke("promotions", "--category", "Surgelés").output
+
+
+def test_promotions_favorites_filter_param(invoke, stub):
+    stub.routes[("GET", "/api/webproductpagews/v6/product-pages/promotions")] = promo_page
+    invoke("promotions", "--favorites")
+    assert stub.calls[-1][2]["filters"] == "boolean=favoritesOnly"
+
+
+def test_promotions_best_sorts_by_saving(invoke, stub):
+    stub.routes[("GET", "/api/webproductpagews/v6/product-pages/promotions")] = promo_page
+    assert json.loads(invoke("promotions", "--best", "--json").output)[0]["deal"]["saving_pct"] == 25
+
+
+ORDERS = {"entities": {"order": {
+    "1000000000001": {"status": "DELIVERED", "dates": {"deliveryStartDate": "2026-01-02T10:00:00+01:00"},
+                      "totalItems": 3, "orderTotals": {"totalPrice": {"amount": "5.00"}}},
+    "1000000000002": {"status": "DELIVERED", "dates": {"deliveryStartDate": "2026-01-09T10:00:00+01:00"},
+                      "totalItems": 1, "orderTotals": {"totalPrice": {"amount": "2.00"}}}}},
+    "result": ["1000000000001", "1000000000002"], "nextPageToken": None}
+
+
+@pytest.fixture
+def order_stub(stub):
+    stub.routes[("GET", "/api/order/v6/orders")] = Resp(200, ORDERS)
+    for oid, items in [("1000000000001", [(MILK, 2), (EGGS, 1)]), ("1000000000002", [(MILK, 1)])]:
+        stub.routes[("GET", f"/api/order/v6/orders/{oid}/decorated")] = Resp(200, {"entities": {"order": {
+            oid: {"items": [{"product": p, "quantity": q} for p, q in items]}}}})
+    return stub
+
+
+def test_orders_newest_first(invoke, order_stub):
+    assert json.loads(invoke("orders", "--json").output)[0]["id"] == "1000000000002"
+
+
+def test_order_refs(invoke, order_stub):
+    assert invoke("order", "1000000000001", "--refs").output.strip() == "MPX_1:2 MPX_2:1"
+
+
+def test_history_counts_orders(invoke, order_stub):
+    assert json.loads(invoke("history", "--json").output)[0]["total_quantity"] == 3
+
+
+def test_order_rejects_bad_id(invoke):
+    assert "not an order id" in invoke("order", "abc").output
 
 
 if __name__ == "__main__":

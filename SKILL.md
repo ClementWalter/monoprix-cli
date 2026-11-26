@@ -1,6 +1,6 @@
 ---
 name: monoprix-cli
-description: Do the grocery shopping on courses.monoprix.fr (Monoprix online delivery) from the terminal with the `monoprix` command — search products (several terms in one call, the account's favourites ranked first), product details (price, unit price, promotions, ingredients, allergens), the account's favourites and "produits habituels", the active cart, and filling it - add, set quantities, remove, clear (dry run unless --yes). Borrows the signed-in browser's session (Chrome, Arc, Brave, Edge, Dia). Never books a slot, checks out or pays. Use when the user wants to do their Monoprix shopping, fill the Monoprix cart from a shopping list, find a product or its price at Monoprix, or see what is in the cart. Triggers - "monoprix", "fais les courses", "remplis le panier monoprix", "ajoute du lait au panier", "liste de courses", "mon panier monoprix", "courses.monoprix.fr", "mes produits habituels".
+description: Do the grocery shopping on courses.monoprix.fr (Monoprix online delivery) from the terminal with the `monoprix` command — the account's usual products (usual quantity, frequency, last purchase, due date), order history, current promotions by category with what each offer really costs (till price and M+ cashback, per unit), price comparison of a usual product against promoted competitors ("you usually buy 2 Monoprix pain de mie, Harrys is on offer and cheaper per kg"), product search and details, and the cart - add, set, remove, clear (dry run unless --yes). Borrows the signed-in browser's session (Chrome, Arc, Brave, Edge, Dia). Never books a slot, checks out or pays. Use when the user wants to do their Monoprix shopping, fill the Monoprix cart from a shopping list, find a product or its price at Monoprix, or see what is in the cart. Triggers - "monoprix", "fais les courses", "promos monoprix", "qu'est-ce qui est en promo", "fais mon panier habituel", "moins cher en promo", "remplis le panier monoprix", "ajoute du lait au panier", "liste de courses", "mon panier monoprix", "courses.monoprix.fr", "mes produits habituels".
 ---
 
 # monoprix-cli
@@ -46,7 +46,26 @@ jar is re-read on every run.
 ## Commands
 
 ```bash
-# Read
+# Read — habits
+monoprix usual                                     # usual qty, frequency, last bought, due date, offer
+monoprix usual --due --horizon 3                   # what to re-buy now (or within 3 days)
+monoprix usual --due --refs                        # "MPX_…:QTY …" for `monoprix add`
+monoprix orders                                    # past orders, newest first
+monoprix order <order-id> [--refs]                 # its lines; --refs to re-order
+monoprix history                                   # every product ordered: orders, total, avg qty
+
+# Read — promotions and prices
+monoprix deals                                     # usual products: own offer + cheaper promoted rivals
+monoprix deals --due --horizon 3                   # same, only what is due
+monoprix deals --products MPX_875909 MPX_2008202   # any products
+monoprix compare MPX_875909 [--qty 2] [--query 'lait demi écrémé']
+monoprix promotions --categories                   # departments with promotion counts
+monoprix promotions --category 'Pain et Viennoiserie' --categories
+monoprix promotions --category 'Pain et Viennoiserie' --category 'Pain de mie'
+monoprix promotions --favorites                    # offers on this account's favourites
+monoprix promotions --category 'Epicerie Sucrée' --kind lot --best --limit 20
+
+# Read — catalogue
 monoprix whoami --json
 monoprix search 'lait demi écrémé'                 # 10 results, favourites first
 monoprix search oeufs beurre 'pain de mie' --limit 5   # several terms, one call
@@ -68,6 +87,15 @@ product URL (`https://courses.monoprix.fr/products/…/MPX_875909`).
 
 ## Recipes
 
+- **Do the weekly basket:** `monoprix deals --due --horizon 3` and
+  `monoprix usual --due --horizon 3`. For each due product, tell the user
+  what to buy, e.g. "you usually take 2 Monoprix pain de mie (3.60 €/kg);
+  Harrys is at -50% on the 2nd, 2 for 3.00 € = 3.00 €/kg, 0.60 € less". Mention
+  when the usual product's own offer needs a second pack. Build one `add` with
+  the chosen refs and quantities, dry run, show, then `--yes`. Then
+  `monoprix promotions --favorites` for offers on other favourites.
+- **What is on offer in a department:** `monoprix promotions --categories`, then
+  `--category <name>` (repeat to go deeper), `--best` to rank by saving.
 - **Fill the cart from a shopping list:** `monoprix search item1 item2 … --limit 5`
   in one call, pick per line (prefer the user's favourites: they come first
   and are what the user usually buys; mind pack size and unit price), then one
@@ -78,6 +106,25 @@ product URL (`https://courses.monoprix.fr/products/…/MPX_875909`).
   (`NOT_REACHED_THRESHOLD`, `MISSING_SLOT`, …).
 - **Then:** tell the user to pick a delivery slot and pay on
   https://courses.monoprix.fr; the CLI does neither.
+
+## Reading the prices
+
+- `net` = what you pay at the till minus the M+ cashback ("cagnotté"), which
+  lands in the Monoprix wallet for a later order. `cost` is the till price
+  alone and `cashback` the wallet part: say which one you quote.
+- `unit_net` is the net price per kg, litre or item (`unit`); compare products
+  on it, never on pack price.
+- `deal_qty` is the quantity that triggers the offer once (2 for "-50% sur le
+  2ème", 3 for "2 +1 offert"); `with_promo` prices that quantity when it is
+  more than what you need. Buying more only pays off for what keeps.
+- "Cliquez ici pour composer votre lot" offers let several products of the same
+  offer (`promotions[].id`) count together; `deal` prices one product alone.
+- Every order also gets the account's order-level discounts (e.g. 10% M+),
+  which change no comparison and are not included.
+- `deals` and `compare` keep competitors with the same unit sharing two name
+  words with the usual product (one-word searches as fallback). The match is
+  lexical: check that a "cheaper" product really is a substitute (size,
+  organic, flavour) before proposing it.
 
 ## Gotchas
 
@@ -91,8 +138,17 @@ product URL (`https://courses.monoprix.fr/products/…/MPX_875909`).
   browser; a stale one gets a 202 challenge.
 - Writes and the product decoration call (`PUT /v6/products`) need the CSRF
   token of the home page (~800 KB, ~0.5 s), fetched once per run.
+- **The WAF answers a burst of searches with a captcha for the whole IP**
+  (405, measured: ~150 searches in a few minutes on 2026-11-26). The CLI spaces
+  requests 0.6 s apart (`MONOPRIX_MIN_INTERVAL`); `deals` runs one to three
+  searches per usual product (~30 products → 20–60 s). Don't loop it. On a 405,
+  ask the user to open courses.monoprix.fr in their browser and solve the
+  captcha if one shows, then retry once.
 - Search queries are cut at 50 characters (the website does the same).
-- `regulars` returns at most 300 products in one page (measured 2026-11-26).
+- `regulars` returns at most 300 products in one page and decorates only 10;
+  the CLI decorates the rest (measured 2026-11-26). Only the ~30 flagged with a
+  frequency are "usual"; the others are favourites and past purchases.
+- The order history (REST and GraphQL alike) keeps three years.
 - `--match` on `favorites` and `regulars` filters client-side on the name.
 - Unavailable products are refused by `add`/`set` with their name; search again
   for a substitute.
