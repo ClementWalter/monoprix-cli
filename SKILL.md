@@ -57,7 +57,7 @@ monoprix history                                   # every product ordered: orde
 # Read — promotions and prices
 monoprix deals                                     # usual products: own offer + cheaper promoted rivals
 monoprix deals --due --horizon 3                   # same, only what is due
-monoprix deals --products MPX_875909 MPX_2008202   # any products
+monoprix deals MPX_875909 MPX_2008202              # any products
 monoprix compare MPX_875909 [--qty 2] [--query 'lait demi écrémé']
 monoprix promotions --categories                   # departments with promotion counts
 monoprix promotions --category 'Pain et Viennoiserie' --categories
@@ -138,12 +138,14 @@ product URL (`https://courses.monoprix.fr/products/…/MPX_875909`).
   browser; a stale one gets a 202 challenge.
 - Writes and the product decoration call (`PUT /v6/products`) need the CSRF
   token of the home page (~800 KB, ~0.5 s), fetched once per run.
-- **The WAF answers a burst of searches with a captcha for the whole IP**
-  (405, measured: ~150 searches in a few minutes on 2026-11-26). The CLI spaces
-  requests 0.6 s apart (`MONOPRIX_MIN_INTERVAL`); `deals` runs one to three
-  searches per usual product (~30 products → 20–60 s). Don't loop it. On a 405,
-  ask the user to open courses.monoprix.fr in their browser and solve the
-  captcha if one shows, then retry once.
+- **The WAF answers a burst of catalogue calls with a captcha for the whole IP**
+  (405; measured 2026-11-26: ~70 calls in 4 minutes → blocked ~6 minutes). Only
+  the catalogue (search, products, promotions, regulars) is behind it; cart and
+  orders are not. The CLI spaces catalogue calls 2.5 s apart
+  (`MONOPRIX_MIN_INTERVAL`), so `deals` on ~30 usual products takes ~1.5–2 min:
+  run it once per basket, prefer `deals --due` or `deals REF …`, and reuse its
+  `--json` instead of re-running. On a 405, wait ~6 minutes (or have the user
+  solve the captcha in their browser), then retry once.
 - Search queries are cut at 50 characters (the website does the same).
 - `regulars` returns at most 300 products in one page and decorates only 10;
   the CLI decorates the rest (measured 2026-11-26). Only the ~30 flagged with a

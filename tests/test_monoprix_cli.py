@@ -300,8 +300,25 @@ def test_waf_challenge_names_the_fix(m, stub):
     stub.routes[("GET", "/api/cart/v1/carts/active")] = Resp(202, "<html>", {"x-amzn-waf-action": "challenge"})
     client = m.Monoprix(stub)
     client._loaded = True
-    with pytest.raises(click.ClickException, match="anti-bot shield wants a fresh token"):
+    with pytest.raises(click.ClickException, match="Wait ~6 minutes"):
         client.get("/api/cart/v1/carts/active")
+
+
+def test_search_is_memoized(m, stub):
+    client = m.Monoprix(stub)
+    client._loaded = True
+    m.search(client, "lait", 5)
+    m.search(client, "Lait", 5)
+    assert len([c for c in stub.calls if c[1].endswith("/search")]) == 1
+
+
+def test_only_catalogue_is_paced(m, stub, monkeypatch):
+    monkeypatch.setattr(m, "MIN_INTERVAL", 60)
+    client = m.Monoprix(stub)
+    client._loaded = True
+    client.get("/api/cart/v1/carts/active")
+    client.get("/api/cart/v1/carts/active")
+    assert client._last == 0.0
 
 
 def test_writes_carry_the_csrf_token(invoke, stub):
@@ -517,6 +534,16 @@ def test_cheaper_on_promo_saving(m, bread_stub):
     res = m.alternatives(client, usual_p, 2, None, 10)
     # Usual: 2 × 2.00 = 4.00 €/kg; Harrys 2 for 3.00 € = 3.00 €/kg, 1 kg bought → 1.00 € saved.
     assert m.cheaper_on_promo(res, 3)[0]["saving_vs_usual"] == "1.00"
+
+
+def test_fallback_never_searches_qualifiers(m, stub):
+    stub.routes[("GET", "/api/webproductpagews/v6/product-pages/search")] = lambda params, _: Resp(
+        200, {"productGroups": [], "metadata": {}})
+    client = m.Monoprix(stub)
+    client._loaded = True
+    usual_p = m.normalize_product(product(MILK, "MPX_1", "Champignon blanc petit prix 200g", "1.79"))
+    m.alternatives(client, usual_p, 1, None, 10)
+    assert [c[2]["q"] for c in stub.calls] == ["Champignon blanc"]
 
 
 def test_usual_fills_undecorated_regulars(invoke, bread_stub):

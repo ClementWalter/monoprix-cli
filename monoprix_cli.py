@@ -54,8 +54,11 @@ BASE = "https://courses.monoprix.fr"
 HOST = "courses.monoprix.fr"
 TIMEOUT = 30
 MAX_RETRIES = 3
-# A burst of ~150 searches in a few minutes got the session a WAF captcha (2026-11-26).
-MIN_INTERVAL = float(os.environ.get("MONOPRIX_MIN_INTERVAL", "0.6"))
+# Only the catalogue (/api/webproductpagews) sits behind the AWS WAF; cart and
+# orders do not. ~70 catalogue calls in 4 minutes got the IP a captcha for ~6
+# minutes (2026-11-26), so catalogue calls are spaced out.
+MIN_INTERVAL = float(os.environ.get("MONOPRIX_MIN_INTERVAL", "2.5"))
+WAF_PREFIX = "/api/webproductpagews"
 MAX_PAGES = 40
 # The website asks 50 products per page; the API accepts the same.
 PAGE_SIZE = 50
@@ -181,6 +184,7 @@ class Monoprix:
         self.source = ""
         self._loaded = False
         self._last = 0.0
+        self.searches: dict[tuple[str, int], list[dict]] = {}
         self._state: dict | None = None
 
     def load_cookies(self) -> None:
@@ -203,8 +207,10 @@ class Monoprix:
             self.s.cookies.set(k, v, domain=HOST)
         self._loaded = True
 
-    def _pace(self) -> None:
-        """Space requests MIN_INTERVAL apart: bursts make the WAF demand a captcha."""
+    def _pace(self, url: str) -> None:
+        """Space catalogue requests MIN_INTERVAL apart: bursts make the WAF demand a captcha."""
+        if WAF_PREFIX not in url:
+            return
         wait = self._last + MIN_INTERVAL - time.monotonic()
         if wait > 0:
             time.sleep(wait)
@@ -214,7 +220,7 @@ class Monoprix:
         """One request with bounded retries on 429/5xx, honoring Retry-After."""
         self.load_cookies()
         for attempt in range(MAX_RETRIES + 1):
-            self._pace()
+            self._pace(url)
             r = self.s.request(method, url, timeout=TIMEOUT, allow_redirects=False, **kw)
             if (r.status_code != 429 and r.status_code < 500) or attempt == MAX_RETRIES:
                 break
@@ -225,8 +231,9 @@ class Monoprix:
         if r.headers.get("x-amzn-waf-action") in ("challenge", "captcha"):
             # The WAF answers 202 (challenge) or 405 (captcha) with an HTML page.
             raise click.ClickException(
-                f"{r.status_code} — the anti-bot shield wants a fresh token. Open {BASE} in the browser "
-                f"({self.source}), let the page load, then retry.")
+                f"{r.status_code} — Monoprix's anti-bot shield blocked the catalogue (too many requests, or a "
+                f"stale token). Wait ~6 minutes, or open {BASE} in the browser ({self.source}) and solve the "
+                "captcha if one shows, then retry once. Cart and order commands still work meanwhile.")
         return r
 
     def session_state(self) -> dict:
@@ -459,9 +466,16 @@ def fill_undecorated(client: Monoprix, rows: list[dict]) -> list[dict]:
 
 
 def search(client: Monoprix, term: str, limit: int) -> list[dict]:
-    """Search results in the site's order: the customer's favourites first, then relevance."""
-    # The website truncates queries to 50 characters; longer ones 400.
-    return fetch_pages(client, "/api/webproductpagews/v6/product-pages/search", {"q": term[:50]}, limit)
+    """Search results in the site's order: the customer's favourites first, then relevance.
+
+    Memoized per run: `deals` asks the same query for products of one kind.
+    """
+    key = (term[:50].lower(), limit)
+    if key not in client.searches:
+        # The website truncates queries to 50 characters; longer ones 400.
+        client.searches[key] = fetch_pages(client, "/api/webproductpagews/v6/product-pages/search",
+                                           {"q": term[:50]}, limit)
+    return client.searches[key]
 
 
 def resolve_ref(value: str) -> str | None:
@@ -882,6 +896,10 @@ STOPWORDS = {"a", "au", "aux", "de", "des", "du", "d", "en", "et", "la", "le", "
 SUB_BRANDS = {"gourmet", "bio", "monoprix"}
 # Extra one-word searches when the two-word query finds too few competitors.
 FALLBACK_SEARCHES = 2
+# Folded qualifiers never searched alone: "petit" finds petits pains for "champignon petit prix".
+QUALIFIERS = {"petit", "grand", "pri", "nature", "blanc", "noir", "rouge", "vert", "extra", "fin", "doux", "frai",
+              "classique", "original", "mini", "maxi", "format", "familial", "gro", "moyen", "nouveau", "recette",
+              "saveur", "gout", "moment", "mon", "ma", "me", "notre", "special", "qualite", "superieure", "entier"}
 
 
 def fold(word: str) -> str:
@@ -953,7 +971,7 @@ def alternatives(client: Monoprix, usual: dict, qty: int, query: str | None, lim
                                   "shared_words": len(cw & set(words))}
         if q == first and not query and len(found) < 3:
             used = {fold(w) for w in first.split()}
-            plans += [(w, None, w) for w in words if w not in used][:FALLBACK_SEARCHES]
+            plans += [(w, None, w) for w in words if w not in used and w not in QUALIFIERS][:FALLBACK_SEARCHES]
     key = lambda r: Decimal((r["with_promo"] or r["deal"])["unit_net"] or "1e9")  # noqa: E731
     return {"usual": usual | {"deal": ref_deal}, "query": " | ".join(q for q, _, _ in plans),
             "alternatives": sorted(found.values(), key=key)}
@@ -1174,18 +1192,18 @@ def compare(client: Monoprix, product, qty, query, limit, as_json):
     emit(res, as_json, render)
 
 
-@cli.command(epilog="\b\nExamples:\n  monoprix deals\n  monoprix deals --due --horizon 3\n  monoprix deals --products MPX_875909 MPX_2008202 --json")
+@cli.command(epilog="\b\nExamples:\n  monoprix deals\n  monoprix deals --due --horizon 3\n  monoprix deals MPX_875909 MPX_2008202 --json")
 @click.option("--due", is_flag=True, help="Only usual products due for re-purchase.")
 @click.option("--horizon", type=int, default=0, show_default=True, help="With --due: also those due within N days.")
-@click.option("--products", "refs", multiple=True, help="Check these products instead of the usual ones (repeat or space-separate).")
+@click.argument("refs", nargs=-1)
 @click.option("--top", type=int, default=3, show_default=True, help="Cheaper promoted alternatives kept per product.")
 @click.option("--limit", type=click.IntRange(1, 100), default=24, show_default=True, help="Search results considered per product.")
 @JSON_OPT
 @click.pass_obj
 def deals(client: Monoprix, due, horizon, refs, top, limit, as_json):
-    """For each usual product: its own offer at your usual quantity, and promoted competitors that end up cheaper."""
+    """For each usual product (or each REF given): its own offer, and promoted competitors that end up cheaper."""
     if refs:
-        ids = [resolve_product_id(client, r) for spec in refs for r in spec.split()]
+        ids = [resolve_product_id(client, r) for r in refs]
         products = decorate(client, ids)
         items = [products[i] for i in ids if i in products]
     else:
@@ -1194,6 +1212,8 @@ def deals(client: Monoprix, due, horizon, refs, top, limit, as_json):
             limit_day = (datetime.now(UTC) + timedelta(days=horizon)).date().isoformat()
             items = [r for r in items if r.get("due") and r["due"] <= limit_day]
     out = []
+    log.info("checking %d products, ~%.0f s (catalogue calls are spaced %.1f s apart)",
+             len(items), len(items) * 1.3 * MIN_INTERVAL, MIN_INTERVAL)
     for it in items:
         qty = it.get("usual_quantity") or 1
         res = alternatives(client, it, qty, None, limit)
