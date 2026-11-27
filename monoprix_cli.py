@@ -58,7 +58,9 @@ MAX_RETRIES = 3
 # orders do not. ~70 catalogue calls in 4 minutes got the IP a captcha for ~6
 # minutes (2026-11-26), so catalogue calls are spaced out.
 MIN_INTERVAL = float(os.environ.get("MONOPRIX_MIN_INTERVAL", "2.5"))
-REF_CACHE = Path(os.environ.get("MONOPRIX_CACHE_DIR") or Path.home() / ".cache" / "monoprix-cli") / "refs.json"
+CACHE_DIR = Path(os.environ.get("MONOPRIX_CACHE_DIR") or Path.home() / ".cache" / "monoprix-cli")
+# Offers run for days; a few hours old is fresh enough to compare prices, and spares the WAF.
+PROMO_TTL = timedelta(hours=float(os.environ.get("MONOPRIX_PROMO_TTL_HOURS") or 6))
 WAF_PREFIX = "/api/webproductpagews"
 MAX_PAGES = 40
 # The website asks 50 products per page; the API accepts the same.
@@ -194,10 +196,14 @@ class Monoprix:
         self.ref_ids: dict[str, str] = {}
         self.ref_cache: Path | None = None
         self._ref_dirty = False
+        self.cache_dir: Path | None = None
+        self.refresh = False
+        self.cache_age: timedelta | None = None
 
-    def use_ref_cache(self, path: Path) -> None:
-        """Load the ref → id cache; an unreadable one is ignored, never fatal."""
-        self.ref_cache = path
+    def use_cache(self, directory: Path) -> None:
+        """Load the ref → id cache and enable the promotions cache; an unreadable one is ignored."""
+        self.cache_dir = directory
+        self.ref_cache = path = directory / "refs.json"
         try:
             self.ref_ids = dict(jsonlib.loads(path.read_text()))
         except (OSError, ValueError, TypeError) as e:
@@ -675,15 +681,15 @@ PRETTY_OPT = click.option("--pretty", is_flag=True, help="Rich table for a human
 @click.group(context_settings={"help_option_names": ["-h", "--help"]},
              epilog="\b\nExamples:\n  monoprix search 'lait demi écrémé'\n  monoprix add MPX_875909:2 --yes\n  monoprix cart")
 @click.option("--debug", is_flag=True, help="Log HTTP details to stderr.")
-@click.option("--no-cache", is_flag=True, help="Ignore the ref → product id cache.")
+@click.option("--no-cache", is_flag=True, help="Ignore the on-disk caches (ref → product id, promotions).")
 @click.pass_context
 def cli(ctx, debug, no_cache):
     """Shop on courses.monoprix.fr: search products, read favourites, fill the cart."""
     logging.basicConfig(level=logging.DEBUG if debug else logging.INFO, format="%(message)s", stream=sys.stderr)
     ctx.obj = Monoprix()
     if not no_cache:
-        # Saves every ref seen, so `add REF…` costs no catalogue call per ref.
-        ctx.obj.use_ref_cache(REF_CACHE)
+        # Every ref seen spares `add REF…` a catalogue call; promotions are reused for PROMO_TTL.
+        ctx.obj.use_cache(CACHE_DIR)
         ctx.call_on_close(ctx.obj.save_ref_cache)
 
 
@@ -1044,11 +1050,36 @@ def promo_categories(body: dict) -> list[dict]:
             for c in (body.get("additionalPageInfo") or {}).get("categories") or []]
 
 
+def cached(client: Monoprix, key: str, fetch):
+    """`fetch()`, through `<cache>/promotions/<key>.json` while younger than PROMO_TTL."""
+    path = client.cache_dir / "promotions" / f"{re.sub(r'[^\w-]', '_', key)}.json" if client.cache_dir else None
+    if path and not client.refresh:
+        try:
+            entry = jsonlib.loads(path.read_text())
+            age = datetime.now(UTC) - datetime.fromisoformat(entry["fetched_at"])
+            if age < PROMO_TTL:
+                log.debug("%s from cache, %d min old", key, age.total_seconds() // 60)
+                client.cache_age = max(client.cache_age or age, age)
+                return entry["data"]
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            log.debug("cache miss %s: %s", key, e)
+    data = fetch()
+    if path:
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_suffix(".tmp")
+            tmp.write_text(jsonlib.dumps({"fetched_at": datetime.now(UTC).isoformat(), "data": data}))
+            tmp.replace(path)
+        except OSError as e:
+            log.debug("cache not saved %s: %s", key, e)
+    return data
+
+
 def resolve_category(client: Monoprix, path: list[str]) -> tuple[str | None, list[dict]]:
     """Category id for a path of names or ids ('Pain et Viennoiserie' 'Pain de mie'), and its subcategories."""
     cat_id = None
     params = {"tag": "web", "maxPageSize": 1, "maxProductsToDecorate": 1, "includeAdditionalPageInfo": "true"}
-    cats = promo_categories(client.get(PROMOTIONS_PATH, params))
+    cats = cached(client, "tree-root", lambda: promo_categories(client.get(PROMOTIONS_PATH, params)))
     for part in path:
         exact = [c for c in cats if part in (c["id"], c["name"]) or part.lower() == (c["name"] or "").lower()]
         hits = exact or [c for c in cats if part.lower() in (c["name"] or "").lower()]
@@ -1056,40 +1087,28 @@ def resolve_category(client: Monoprix, path: list[str]) -> tuple[str | None, lis
             names = ", ".join(f"{c['name']!r}" for c in (hits or cats))
             raise click.BadParameter(f"category {part!r} matches {len(hits)}; pick one of: {names}")
         cat_id = hits[0]["id"]
-        cats = promo_categories(client.get(PROMOTIONS_PATH, params | {"categoryId": cat_id}))
+        cats = cached(client, f"tree-{cat_id}",
+                      lambda cid=cat_id: promo_categories(client.get(PROMOTIONS_PATH, params | {"categoryId": cid})))
     return cat_id, cats
 
 
-def promotions(client: Monoprix, category: str | None, favorites: bool, limit: int | None) -> list[dict]:
+def promotions(client: Monoprix, category: str | None, favorites: bool) -> list[dict]:
+    """Every product on offer in `category` (all when None), pulled whole so the cache can answer any filter."""
     params = {"categoryId": category} if category else {}
     if favorites:
         params["filters"] = "boolean=favoritesOnly"
-    if limit:
-        rows = fetch_pages(client, PROMOTIONS_PATH, params, limit)
-    else:
+
+    def pull() -> list[dict]:
         log.info("fetching every promotion%s (pages of %d, ~%.1f s apart)…",
                  " in this category" if category else "", BIG_PAGE, MIN_INTERVAL)
         rows = fetch_pages(client, PROMOTIONS_PATH, params, None, BIG_PAGE, FULL_MAX_PAGES)
         log.info("%d promotions", len(rows))
+        return rows
+
+    rows = cached(client, f"rows-{category or 'all'}{'-favorites' if favorites else ''}", pull)
     for r in rows:
         r["deal"] = deal(r, deal(r, 1)["deal_qty"])
     return rows
-
-
-def load_dump(path: Path) -> list[dict]:
-    """Rows of a `promotions --all --json` dump."""
-    try:
-        rows = jsonlib.loads(path.read_text())
-    except ValueError as e:
-        raise click.BadParameter(f"{path} is not JSON ({e}); write it with `monoprix promotions --all --json > {path}`.")
-    if not isinstance(rows, list) or not all(isinstance(r, dict) and "deal" in r for r in rows):
-        raise click.BadParameter(f"{path} is not a promotions dump; write it with `monoprix promotions --all --json`.")
-    return rows
-
-
-def category_names(r: dict) -> list[str]:
-    """Names along a product's category path (the API gives strings or {name} objects)."""
-    return [c if isinstance(c, str) else str((c or {}).get("name") or "") for c in r.get("category_path") or []]
 
 
 def deal_line(r: dict) -> str:
@@ -1193,7 +1212,7 @@ def history(client: Monoprix, limit, as_json):
         f"\t{r['name']}\t{euros(r['price'])}\t{promo_text(r)}\t{r['ref']}") for r in rs])
 
 
-@cli.command("promotions", epilog="\b\nExamples:\n  monoprix promotions --categories\n  monoprix promotions --category 'Pain et Viennoiserie' --categories\n  monoprix promotions --category 'Pain et Viennoiserie' --category 'Pain de mie'\n  monoprix promotions --favorites\n  monoprix promotions --category Epicerie --best --limit 20 --json\n  monoprix promotions --all --json > promos.json\n  monoprix promotions --from promos.json --category Bébé --best --min-saving 30")
+@cli.command("promotions", epilog="\b\nExamples:\n  monoprix promotions --categories\n  monoprix promotions --category 'Pain et Viennoiserie' --categories\n  monoprix promotions --category 'Pain et Viennoiserie' --category 'Pain de mie'\n  monoprix promotions --favorites\n  monoprix promotions --category Epicerie --best --limit 20 --json\n  monoprix promotions --best --min-saving 40\n  monoprix promotions --category Bébé --kind lot --refresh")
 @click.option("--category", "category_path", multiple=True,
               help="Category name or id; repeat to go down the tree (names from --categories).")
 @click.option("--categories", "list_categories", is_flag=True, help="List the (sub)categories with their promotion counts.")
@@ -1202,28 +1221,25 @@ def history(client: Monoprix, limit, as_json):
 @click.option("--match", help="Keep products whose name contains this text (client-side).")
 @click.option("--best", is_flag=True, help="Sort by saving percentage, biggest first.")
 @click.option("--min-saving", type=click.IntRange(0, 100), help="Keep offers saving at least N% (net, at deal quantity).")
-@click.option("--all", "everything", is_flag=True, help="Every product on offer, no --limit (a dump for --from).")
-@click.option("--from", "dump", type=click.Path(exists=True, dir_okay=False, path_type=Path),
-              help="Filter a saved `--all --json` dump offline; --category then matches the product's category path.")
+@click.option("--all", "everything", is_flag=True, help="Every matching product, no --limit.")
+@click.option("--refresh", is_flag=True, help="Re-pull from the site instead of the cache (fresh for PROMO_TTL, 6 h).")
 @click.option("--limit", type=click.IntRange(1), default=50, show_default=True, help="Show at most N products.")
 @JSON_OPT
 @PRETTY_OPT
 @click.pass_obj
 def promotions_cmd(client: Monoprix, category_path, list_categories, favorites, kind, match, best, min_saving,
-                   everything, dump, limit, as_json, pretty):
-    """Products on offer now, each with what its offer really costs (till and M+ cashback)."""
-    if dump:
-        if list_categories or favorites:
-            raise click.BadParameter("--categories and --favorites need the live site; drop --from.")
-        rows = load_dump(dump)
-        for part in category_path:
-            rows = [r for r in rows if any(part.lower() in c.lower() for c in category_names(r))]
-    else:
-        cat_id, subcats = resolve_category(client, list(category_path))
-        if list_categories:
-            return emit(subcats, as_json, lambda cs: [click.echo(f"{c['count']}\t{c['name']}\t{c['id']}") for c in cs])
-        whole = everything or bool(kind or match or best or min_saving is not None)
-        rows = promotions(client, cat_id, favorites, None if whole else limit)
+                   everything, refresh, limit, as_json, pretty):
+    """Products on offer now, each with what its offer really costs (till and M+ cashback).
+
+    Pulled whole per category and cached on disk, so further filters cost no request.
+    """
+    client.refresh = refresh
+    cat_id, subcats = resolve_category(client, list(category_path))
+    if list_categories:
+        return emit(subcats, as_json, lambda cs: [click.echo(f"{c['count']}\t{c['name']}\t{c['id']}") for c in cs])
+    rows = promotions(client, cat_id, favorites)
+    if client.cache_age is not None:
+        log.info("from cache (%d min old; --refresh to re-pull)", client.cache_age.total_seconds() // 60)
     kinds = {"immediate": ("immediate_pct", "immediate_eur"), "lot": ("nth_off", "free"),
              "cashback": ("cashback_pct", "cashback_nth", "cashback_fixed")}
     if kind:

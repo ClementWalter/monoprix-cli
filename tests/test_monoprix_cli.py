@@ -164,7 +164,7 @@ def stub():
 def invoke(m, stub, monkeypatch, tmp_path):
     """Invoke the CLI with the stub session, a cookie from the environment and a temp ref cache."""
     monkeypatch.setenv("MONOPRIX_COOKIE", "global_sid=sid-123; aws-waf-token=tok")
-    monkeypatch.setattr(m, "REF_CACHE", tmp_path / "refs.json")
+    monkeypatch.setattr(m, "CACHE_DIR", tmp_path)
     cls = m.Monoprix
     monkeypatch.setattr(m, "Monoprix", lambda: cls(stub))
     return lambda *args: CliRunner().invoke(m.cli, list(args))
@@ -403,28 +403,28 @@ def bop_calls(stub):
 
 def test_add_saves_refs_to_the_cache(m, invoke):
     invoke("add", "MPX_1")
-    assert json.loads(m.REF_CACHE.read_text())["MPX_1"] == MILK
+    assert json.loads((m.CACHE_DIR / "refs.json").read_text())["MPX_1"] == MILK
 
 
 def test_add_uses_cached_refs_without_bop(m, invoke, stub):
-    m.REF_CACHE.write_text(json.dumps({"MPX_1": MILK}))
+    (m.CACHE_DIR / "refs.json").write_text(json.dumps({"MPX_1": MILK}))
     invoke("add", "MPX_1")
     assert bop_calls(stub) == []
 
 
 def test_search_fills_the_cache(m, invoke):
     invoke("search", "lait")
-    assert json.loads(m.REF_CACHE.read_text())["MPX_1"] == MILK
+    assert json.loads((m.CACHE_DIR / "refs.json").read_text())["MPX_1"] == MILK
 
 
 def test_no_cache_ignores_cached_refs(m, invoke, stub):
-    m.REF_CACHE.write_text(json.dumps({"MPX_1": MILK}))
+    (m.CACHE_DIR / "refs.json").write_text(json.dumps({"MPX_1": MILK}))
     invoke("--no-cache", "add", "MPX_1")
     assert len(bop_calls(stub)) == 1
 
 
 def test_corrupt_cache_is_ignored(m, invoke):
-    m.REF_CACHE.write_text("not json")
+    (m.CACHE_DIR / "refs.json").write_text("not json")
     assert invoke("add", "MPX_1").exit_code == 0
 
 
@@ -645,47 +645,70 @@ def test_promotions_min_saving_filters(invoke, stub):
     assert json.loads(invoke("promotions", "--min-saving", "30", "--json").output) == []
 
 
+PROMOS = "/api/webproductpagews/v6/product-pages/promotions"
+
+
+def promo_calls(stub):
+    return [c for c in stub.calls if c[1] == PROMOS]
+
+
 @pytest.fixture
-def dump(tmp_path):
-    rows = [{"ref": "MPX_7", "name": "Gourdes pomme", "price": "3.00", "promotions": [], "unit": "kg",
-             "category_path": ["Bébé", "Repas bébé"], "deal": {"saving_pct": 30, "qty": 2, "net": "4.20",
-             "cashback": "0.00", "unit_net": "3.50", "unit": "kg"}},
-            {"ref": "MPX_8", "name": "Biscuits", "price": "2.00", "promotions": [], "unit": "kg",
-             "category_path": [{"name": "Epicerie Sucrée"}], "deal": {"saving_pct": 50, "qty": 2, "net": "2.00",
-             "cashback": "0.00", "unit_net": "5.00", "unit": "kg"}}]
-    path = tmp_path / "promos.json"
-    path.write_text(json.dumps(rows))
-    return path
+def promo_stub(stub):
+    stub.routes[("GET", PROMOS)] = promo_page
+    return stub
 
 
-def test_promotions_from_dump_filters_category_offline(invoke, dump):
-    rows = json.loads(invoke("promotions", "--from", str(dump), "--category", "bébé", "--json").output)
-    assert [r["ref"] for r in rows] == ["MPX_7"]
+def test_promotions_second_run_hits_the_cache(invoke, promo_stub):
+    invoke("promotions")
+    before = len(promo_calls(promo_stub))
+    invoke("promotions", "--best", "--kind", "lot")
+    assert len(promo_calls(promo_stub)) == before
 
 
-def test_promotions_from_dump_reads_category_objects(invoke, dump):
-    rows = json.loads(invoke("promotions", "--from", str(dump), "--category", "sucrée", "--json").output)
-    assert [r["ref"] for r in rows] == ["MPX_8"]
+def test_promotions_cached_rows_keep_deals(invoke, promo_stub):
+    invoke("promotions")
+    assert json.loads(invoke("promotions", "--best", "--json").output)[0]["deal"]["saving_pct"] == 25
 
 
-def test_promotions_from_dump_sends_nothing(invoke, stub, dump):
-    invoke("promotions", "--from", str(dump), "--best")
-    assert stub.calls == []
+def test_promotions_cached_category_tree(invoke, promo_stub):
+    invoke("promotions", "--category", "pain et", "--categories")
+    before = len(promo_calls(promo_stub))
+    invoke("promotions", "--category", "pain et", "--categories")
+    assert len(promo_calls(promo_stub)) == before
 
 
-def test_promotions_from_dump_best(invoke, dump):
-    rows = json.loads(invoke("promotions", "--from", str(dump), "--best", "--json").output)
-    assert rows[0]["ref"] == "MPX_8"
+def test_promotions_refresh_re_pulls(invoke, promo_stub):
+    invoke("promotions")
+    before = len(promo_calls(promo_stub))
+    invoke("promotions", "--refresh")
+    assert len(promo_calls(promo_stub)) > before
 
 
-def test_promotions_from_bad_dump(invoke, tmp_path):
-    bad = tmp_path / "x.json"
-    bad.write_text("{}")
-    assert "not a promotions dump" in invoke("promotions", "--from", str(bad)).output
+def test_promotions_stale_cache_re_pulls(m, invoke, promo_stub):
+    invoke("promotions")
+    path = m.CACHE_DIR / "promotions" / "rows-all.json"
+    entry = json.loads(path.read_text())
+    path.write_text(json.dumps(entry | {"fetched_at": "2020-01-01T00:00:00+00:00"}))
+    before = len(promo_calls(promo_stub))
+    invoke("promotions")
+    assert len(promo_calls(promo_stub)) > before
 
 
-def test_promotions_from_refuses_favorites(invoke, dump):
-    assert "need the live site" in invoke("promotions", "--from", str(dump), "--favorites").output
+def test_promotions_no_cache_writes_nothing(m, invoke, promo_stub):
+    invoke("--no-cache", "promotions")
+    assert not (m.CACHE_DIR / "promotions").exists()
+
+
+def test_promotions_favorites_cached_apart(invoke, promo_stub):
+    invoke("promotions")
+    invoke("promotions", "--favorites")
+    assert promo_calls(promo_stub)[-1][2]["filters"] == "boolean=favoritesOnly"
+
+
+def test_promotions_corrupt_cache_re_pulls(m, invoke, promo_stub):
+    (m.CACHE_DIR / "promotions").mkdir(parents=True)
+    (m.CACHE_DIR / "promotions" / "rows-all.json").write_text("garbage")
+    assert json.loads(invoke("promotions", "--json").output)[0]["ref"] == "MPX_3"
 
 
 ORDERS = {"entities": {"order": {
