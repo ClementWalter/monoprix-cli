@@ -64,6 +64,9 @@ monoprix promotions --category 'Pain et Viennoiserie' --categories
 monoprix promotions --category 'Pain et Viennoiserie' --category 'Pain de mie'
 monoprix promotions --favorites                    # offers on this account's favourites
 monoprix promotions --category 'Epicerie Sucrée' --kind lot --best --limit 20
+monoprix promotions --all --json > promos.json     # every offer (~5000, ~1 min), once
+monoprix promotions --from promos.json --category bébé --best --limit 20   # offline
+monoprix promotions --from promos.json --min-saving 40 --kind lot          # offline
 
 # Read — catalogue
 monoprix whoami --json
@@ -94,6 +97,11 @@ product URL (`https://courses.monoprix.fr/products/…/MPX_875909`).
   when the usual product's own offer needs a second pack. Build one `add` with
   the chosen refs and quantities, dry run, show, then `--yes`. Then
   `monoprix promotions --favorites` for offers on other favourites.
+- **Explore the good deals:** pull everything once with
+  `monoprix promotions --all --json > <scratch>/promos.json`, then answer every
+  question from it with `--from <file>` (`--category`, `--kind`, `--match`,
+  `--min-saving`, `--best`): no request, no anti-bot risk. Re-pull when the
+  offers change (they run for a week or so).
 - **What is on offer in a department:** `monoprix promotions --categories`, then
   `--category <name>` (repeat to go deeper), `--best` to rank by saving.
 - **Fill the cart from a shopping list:** `monoprix search item1 item2 … --limit 5`
@@ -151,6 +159,14 @@ product URL (`https://courses.monoprix.fr/products/…/MPX_875909`).
   `~/.cache/monoprix-cli/refs.json` (ref → id never changes; `--no-cache` to
   skip). So `search` first, then one `add` with all lines: it costs one
   catalogue call. Product ids (UUIDs) never cost a lookup.
+- Full promotion pulls (`--all`, `--best`, `--kind`, `--match`,
+  `--min-saving`) read pages of 200 (measured 2026-11-27: 4982 offers, 25
+  requests, 63 s, no block). With `--from`, `--category` matches the product's
+  own category path (one path each, e.g. `Bébé > Couches`), not the
+  promotion tree, which lists a product under several branches (Promotions,
+  Black Friday, Nos sélections…).
+- « Offre du moment » gives no amount: such products show 0% and sink in
+  `--best` (10 of 4982 measured).
 - Search queries are cut at 50 characters (the website does the same).
 - `regulars` returns at most 300 products in one page and decorates only 10;
   the CLI decorates the rest (measured 2026-11-26). Only the ~30 flagged with a

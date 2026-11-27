@@ -629,6 +629,65 @@ def test_promotions_best_sorts_by_saving(invoke, stub):
     assert json.loads(invoke("promotions", "--best", "--json").output)[0]["deal"]["saving_pct"] == 25
 
 
+def test_promotions_full_pull_uses_big_pages(invoke, stub):
+    stub.routes[("GET", "/api/webproductpagews/v6/product-pages/promotions")] = promo_page
+    invoke("promotions", "--best")
+    assert stub.calls[-1][2]["maxPageSize"] == 200
+
+
+def test_promotions_all_ignores_limit(invoke, stub):
+    stub.routes[("GET", "/api/webproductpagews/v6/product-pages/promotions")] = promo_page
+    assert len(json.loads(invoke("promotions", "--all", "--limit", "1", "--json").output)) == 2
+
+
+def test_promotions_min_saving_filters(invoke, stub):
+    stub.routes[("GET", "/api/webproductpagews/v6/product-pages/promotions")] = promo_page
+    assert json.loads(invoke("promotions", "--min-saving", "30", "--json").output) == []
+
+
+@pytest.fixture
+def dump(tmp_path):
+    rows = [{"ref": "MPX_7", "name": "Gourdes pomme", "price": "3.00", "promotions": [], "unit": "kg",
+             "category_path": ["Bébé", "Repas bébé"], "deal": {"saving_pct": 30, "qty": 2, "net": "4.20",
+             "cashback": "0.00", "unit_net": "3.50", "unit": "kg"}},
+            {"ref": "MPX_8", "name": "Biscuits", "price": "2.00", "promotions": [], "unit": "kg",
+             "category_path": [{"name": "Epicerie Sucrée"}], "deal": {"saving_pct": 50, "qty": 2, "net": "2.00",
+             "cashback": "0.00", "unit_net": "5.00", "unit": "kg"}}]
+    path = tmp_path / "promos.json"
+    path.write_text(json.dumps(rows))
+    return path
+
+
+def test_promotions_from_dump_filters_category_offline(invoke, dump):
+    rows = json.loads(invoke("promotions", "--from", str(dump), "--category", "bébé", "--json").output)
+    assert [r["ref"] for r in rows] == ["MPX_7"]
+
+
+def test_promotions_from_dump_reads_category_objects(invoke, dump):
+    rows = json.loads(invoke("promotions", "--from", str(dump), "--category", "sucrée", "--json").output)
+    assert [r["ref"] for r in rows] == ["MPX_8"]
+
+
+def test_promotions_from_dump_sends_nothing(invoke, stub, dump):
+    invoke("promotions", "--from", str(dump), "--best")
+    assert stub.calls == []
+
+
+def test_promotions_from_dump_best(invoke, dump):
+    rows = json.loads(invoke("promotions", "--from", str(dump), "--best", "--json").output)
+    assert rows[0]["ref"] == "MPX_8"
+
+
+def test_promotions_from_bad_dump(invoke, tmp_path):
+    bad = tmp_path / "x.json"
+    bad.write_text("{}")
+    assert "not a promotions dump" in invoke("promotions", "--from", str(bad)).output
+
+
+def test_promotions_from_refuses_favorites(invoke, dump):
+    assert "need the live site" in invoke("promotions", "--from", str(dump), "--favorites").output
+
+
 ORDERS = {"entities": {"order": {
     "1000000000001": {"status": "DELIVERED", "dates": {"deliveryStartDate": "2026-01-02T10:00:00+01:00"},
                       "totalItems": 3, "orderTotals": {"totalPrice": {"amount": "5.00"}}},

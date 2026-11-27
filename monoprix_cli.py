@@ -63,6 +63,9 @@ WAF_PREFIX = "/api/webproductpagews"
 MAX_PAGES = 40
 # The website asks 50 products per page; the API accepts the same.
 PAGE_SIZE = 50
+# Largest page measured to come back fully decorated (2026-11-27); full pulls use it to spare the WAF.
+BIG_PAGE = 200
+FULL_MAX_PAGES = 100
 # PUT /v6/products answered 300 ids at once (measured); 100 keeps requests small.
 DECORATE_BATCH = 100
 SESSION_COOKIE = "global_sid"
@@ -467,11 +470,15 @@ def page_products(body: dict) -> list[dict]:
     return out
 
 
-def fetch_pages(client: Monoprix, path: str, params: dict, limit: int | None) -> list[dict]:
+def fetch_pages(client: Monoprix, path: str, params: dict, limit: int | None,
+                page_size: int = PAGE_SIZE, max_pages: int | None = None) -> list[dict]:
     """Follow `metadata.nextPageToken` until the page set ends or `limit` products are in hand."""
+    max_pages = max_pages or MAX_PAGES
     out, seen, token = [], set(), None
-    size = min(limit or PAGE_SIZE, PAGE_SIZE)
-    for _ in range(MAX_PAGES):
+    size = min(limit or page_size, page_size)
+    for n in range(max_pages):
+        if n:
+            log.debug("page %d, %d products so far", n + 1, len(out))
         q = params | {"tag": "web", "maxPageSize": size, "maxProductsToDecorate": size}
         if token:
             q["pageToken"] = token
@@ -485,7 +492,7 @@ def fetch_pages(client: Monoprix, path: str, params: dict, limit: int | None) ->
             rows = fill_undecorated(client, out[:limit])
             client.remember(rows)
             return rows
-    raise click.ClickException(f"More than {MAX_PAGES} pages; narrow the query or pass --limit.")
+    raise click.ClickException(f"More than {max_pages} pages; narrow the query or pass --limit.")
 
 
 def fill_undecorated(client: Monoprix, rows: list[dict]) -> list[dict]:
@@ -1057,10 +1064,32 @@ def promotions(client: Monoprix, category: str | None, favorites: bool, limit: i
     params = {"categoryId": category} if category else {}
     if favorites:
         params["filters"] = "boolean=favoritesOnly"
-    rows = fetch_pages(client, PROMOTIONS_PATH, params, limit)
+    if limit:
+        rows = fetch_pages(client, PROMOTIONS_PATH, params, limit)
+    else:
+        log.info("fetching every promotion%s (pages of %d, ~%.1f s apart)…",
+                 " in this category" if category else "", BIG_PAGE, MIN_INTERVAL)
+        rows = fetch_pages(client, PROMOTIONS_PATH, params, None, BIG_PAGE, FULL_MAX_PAGES)
+        log.info("%d promotions", len(rows))
     for r in rows:
         r["deal"] = deal(r, deal(r, 1)["deal_qty"])
     return rows
+
+
+def load_dump(path: Path) -> list[dict]:
+    """Rows of a `promotions --all --json` dump."""
+    try:
+        rows = jsonlib.loads(path.read_text())
+    except ValueError as e:
+        raise click.BadParameter(f"{path} is not JSON ({e}); write it with `monoprix promotions --all --json > {path}`.")
+    if not isinstance(rows, list) or not all(isinstance(r, dict) and "deal" in r for r in rows):
+        raise click.BadParameter(f"{path} is not a promotions dump; write it with `monoprix promotions --all --json`.")
+    return rows
+
+
+def category_names(r: dict) -> list[str]:
+    """Names along a product's category path (the API gives strings or {name} objects)."""
+    return [c if isinstance(c, str) else str((c or {}).get("name") or "") for c in r.get("category_path") or []]
 
 
 def deal_line(r: dict) -> str:
@@ -1164,7 +1193,7 @@ def history(client: Monoprix, limit, as_json):
         f"\t{r['name']}\t{euros(r['price'])}\t{promo_text(r)}\t{r['ref']}") for r in rs])
 
 
-@cli.command("promotions", epilog="\b\nExamples:\n  monoprix promotions --categories\n  monoprix promotions --category 'Pain et Viennoiserie' --categories\n  monoprix promotions --category 'Pain et Viennoiserie' --category 'Pain de mie'\n  monoprix promotions --favorites\n  monoprix promotions --category Epicerie --best --limit 20 --json")
+@cli.command("promotions", epilog="\b\nExamples:\n  monoprix promotions --categories\n  monoprix promotions --category 'Pain et Viennoiserie' --categories\n  monoprix promotions --category 'Pain et Viennoiserie' --category 'Pain de mie'\n  monoprix promotions --favorites\n  monoprix promotions --category Epicerie --best --limit 20 --json\n  monoprix promotions --all --json > promos.json\n  monoprix promotions --from promos.json --category Bébé --best --min-saving 30")
 @click.option("--category", "category_path", multiple=True,
               help="Category name or id; repeat to go down the tree (names from --categories).")
 @click.option("--categories", "list_categories", is_flag=True, help="List the (sub)categories with their promotion counts.")
@@ -1172,26 +1201,41 @@ def history(client: Monoprix, limit, as_json):
 @click.option("--kind", type=click.Choice(["immediate", "lot", "cashback"]), help="immediate: price cut; lot: 2nd at -x% / x+1 free; cashback: M+ wallet.")
 @click.option("--match", help="Keep products whose name contains this text (client-side).")
 @click.option("--best", is_flag=True, help="Sort by saving percentage, biggest first.")
-@click.option("--limit", type=click.IntRange(1, 2000), default=50, show_default=True, help="Show at most N products.")
+@click.option("--min-saving", type=click.IntRange(0, 100), help="Keep offers saving at least N% (net, at deal quantity).")
+@click.option("--all", "everything", is_flag=True, help="Every product on offer, no --limit (a dump for --from).")
+@click.option("--from", "dump", type=click.Path(exists=True, dir_okay=False, path_type=Path),
+              help="Filter a saved `--all --json` dump offline; --category then matches the product's category path.")
+@click.option("--limit", type=click.IntRange(1), default=50, show_default=True, help="Show at most N products.")
 @JSON_OPT
 @PRETTY_OPT
 @click.pass_obj
-def promotions_cmd(client: Monoprix, category_path, list_categories, favorites, kind, match, best, limit, as_json, pretty):
+def promotions_cmd(client: Monoprix, category_path, list_categories, favorites, kind, match, best, min_saving,
+                   everything, dump, limit, as_json, pretty):
     """Products on offer now, each with what its offer really costs (till and M+ cashback)."""
-    cat_id, subcats = resolve_category(client, list(category_path))
-    if list_categories:
-        return emit(subcats, as_json, lambda cs: [click.echo(f"{c['count']}\t{c['name']}\t{c['id']}") for c in cs])
-    filtered = bool(kind or match or best)
-    rows = promotions(client, cat_id, favorites, None if filtered else limit)
+    if dump:
+        if list_categories or favorites:
+            raise click.BadParameter("--categories and --favorites need the live site; drop --from.")
+        rows = load_dump(dump)
+        for part in category_path:
+            rows = [r for r in rows if any(part.lower() in c.lower() for c in category_names(r))]
+    else:
+        cat_id, subcats = resolve_category(client, list(category_path))
+        if list_categories:
+            return emit(subcats, as_json, lambda cs: [click.echo(f"{c['count']}\t{c['name']}\t{c['id']}") for c in cs])
+        whole = everything or bool(kind or match or best or min_saving is not None)
+        rows = promotions(client, cat_id, favorites, None if whole else limit)
     kinds = {"immediate": ("immediate_pct", "immediate_eur"), "lot": ("nth_off", "free"),
              "cashback": ("cashback_pct", "cashback_nth", "cashback_fixed")}
     if kind:
         rows = [r for r in rows if any(p["kind"] in kinds[kind] for p in r["promotions"])]
     if match:
         rows = [r for r in rows if match.lower() in (r["name"] or "").lower()]
+    if min_saving is not None:
+        rows = [r for r in rows if r["deal"]["saving_pct"] >= min_saving]
     if best:
         rows.sort(key=lambda r: (-r["deal"]["saving_pct"], r["name"] or ""))
-    rows = rows[:limit]
+    if not everything:
+        rows = rows[:limit]
     if pretty:
         return pretty_deals(rows, "Promotions")
     emit(rows, as_json, lambda rs: [click.echo(deal_line(r)) for r in rs])
