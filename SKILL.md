@@ -146,6 +146,11 @@ product URL (`https://courses.monoprix.fr/products/…/MPX_875909`).
   run it once per basket, prefer `deals --due` or `deals REF …`, and reuse its
   `--json` instead of re-running. On a 405, wait ~6 minutes (or have the user
   solve the captcha in their browser), then retry once.
+- `add`/`set`/`remove` with a ref cost one catalogue call per ref the CLI has
+  never seen; every ref seen by any command is cached in
+  `~/.cache/monoprix-cli/refs.json` (ref → id never changes; `--no-cache` to
+  skip). So `search` first, then one `add` with all lines: it costs one
+  catalogue call. Product ids (UUIDs) never cost a lookup.
 - Search queries are cut at 50 characters (the website does the same).
 - `regulars` returns at most 300 products in one page and decorates only 10;
   the CLI decorates the rest (measured 2026-11-26). Only the ~30 flagged with a

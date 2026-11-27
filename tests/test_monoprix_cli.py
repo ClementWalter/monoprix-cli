@@ -161,9 +161,10 @@ def stub():
 
 
 @pytest.fixture
-def invoke(m, stub, monkeypatch):
-    """Invoke the CLI with the stub session and a cookie from the environment."""
+def invoke(m, stub, monkeypatch, tmp_path):
+    """Invoke the CLI with the stub session, a cookie from the environment and a temp ref cache."""
     monkeypatch.setenv("MONOPRIX_COOKIE", "global_sid=sid-123; aws-waf-token=tok")
+    monkeypatch.setattr(m, "REF_CACHE", tmp_path / "refs.json")
     cls = m.Monoprix
     monkeypatch.setattr(m, "Monoprix", lambda: cls(stub))
     return lambda *args: CliRunner().invoke(m.cli, list(args))
@@ -394,6 +395,37 @@ def test_add_refuses_unavailable(invoke, stub):
 
 def test_add_json_reports_plan(invoke):
     assert json.loads(invoke("add", "MPX_2", "--json").output)["changes"][0]["after"] == 1
+
+
+def bop_calls(stub):
+    return [c for c in stub.calls if c[1].endswith("/products/bop")]
+
+
+def test_add_saves_refs_to_the_cache(m, invoke):
+    invoke("add", "MPX_1")
+    assert json.loads(m.REF_CACHE.read_text())["MPX_1"] == MILK
+
+
+def test_add_uses_cached_refs_without_bop(m, invoke, stub):
+    m.REF_CACHE.write_text(json.dumps({"MPX_1": MILK}))
+    invoke("add", "MPX_1")
+    assert bop_calls(stub) == []
+
+
+def test_search_fills_the_cache(m, invoke):
+    invoke("search", "lait")
+    assert json.loads(m.REF_CACHE.read_text())["MPX_1"] == MILK
+
+
+def test_no_cache_ignores_cached_refs(m, invoke, stub):
+    m.REF_CACHE.write_text(json.dumps({"MPX_1": MILK}))
+    invoke("--no-cache", "add", "MPX_1")
+    assert len(bop_calls(stub)) == 1
+
+
+def test_corrupt_cache_is_ignored(m, invoke):
+    m.REF_CACHE.write_text("not json")
+    assert invoke("add", "MPX_1").exit_code == 0
 
 
 def test_clear_empty_cart(invoke, stub):

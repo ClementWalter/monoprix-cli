@@ -58,6 +58,7 @@ MAX_RETRIES = 3
 # orders do not. ~70 catalogue calls in 4 minutes got the IP a captcha for ~6
 # minutes (2026-11-26), so catalogue calls are spaced out.
 MIN_INTERVAL = float(os.environ.get("MONOPRIX_MIN_INTERVAL", "2.5"))
+REF_CACHE = Path(os.environ.get("MONOPRIX_CACHE_DIR") or Path.home() / ".cache" / "monoprix-cli") / "refs.json"
 WAF_PREFIX = "/api/webproductpagews"
 MAX_PAGES = 40
 # The website asks 50 products per page; the API accepts the same.
@@ -186,6 +187,35 @@ class Monoprix:
         self._last = 0.0
         self.searches: dict[tuple[str, int], list[dict]] = {}
         self._state: dict | None = None
+        # MPX ref → product id; neither is ever reassigned, so the disk copy cannot go stale.
+        self.ref_ids: dict[str, str] = {}
+        self.ref_cache: Path | None = None
+        self._ref_dirty = False
+
+    def use_ref_cache(self, path: Path) -> None:
+        """Load the ref → id cache; an unreadable one is ignored, never fatal."""
+        self.ref_cache = path
+        try:
+            self.ref_ids = dict(jsonlib.loads(path.read_text()))
+        except (OSError, ValueError, TypeError) as e:
+            log.debug("ref cache not loaded: %s", e)
+
+    def remember(self, products: list[dict]) -> None:
+        for p in products:
+            if p.get("ref") and p.get("id") and self.ref_ids.get(p["ref"]) != p["id"]:
+                self.ref_ids[p["ref"]] = p["id"]
+                self._ref_dirty = True
+
+    def save_ref_cache(self) -> None:
+        if not (self.ref_cache and self._ref_dirty):
+            return
+        try:
+            self.ref_cache.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.ref_cache.with_suffix(".tmp")
+            tmp.write_text(jsonlib.dumps(self.ref_ids, sort_keys=True))
+            tmp.replace(self.ref_cache)
+        except OSError as e:
+            log.debug("ref cache not saved: %s", e)
 
     def load_cookies(self) -> None:
         """$MONOPRIX_COOKIE (a Cookie header), else the freshest browser session's jar.
@@ -452,7 +482,9 @@ def fetch_pages(client: Monoprix, path: str, params: dict, limit: int | None) ->
                 out.append(p)
         token = (body.get("metadata") or {}).get("nextPageToken")
         if not token or (limit and len(out) >= limit):
-            return fill_undecorated(client, out[:limit])
+            rows = fill_undecorated(client, out[:limit])
+            client.remember(rows)
+            return rows
     raise click.ClickException(f"More than {MAX_PAGES} pages; narrow the query or pass --limit.")
 
 
@@ -496,6 +528,7 @@ def bop(client: Monoprix, ref: str) -> dict:
 def product_detail(client: Monoprix, ref: str) -> dict:
     body = bop(client, ref)
     p = normalize_product(body.get("product") or {})
+    client.remember([p])
     fields = {f.get("title"): f.get("content") for f in (body.get("bopData") or {}).get("fields") or []}
     return p | {"description": (body.get("bopData") or {}).get("detailedDescription"),
                 "ingredients": fields.get("ingredients"), "allergens": fields.get("allergens"),
@@ -508,7 +541,9 @@ def decorate(client: Monoprix, ids: list[str]) -> dict[str, dict]:
         return {}
     # A PUT, so the CSRF token is required even though it only reads.
     body = client.request("PUT", "/api/webproductpagews/v6/products", write=True, json=ids)
-    return {p["productId"]: normalize_product(p) for p in body.get("products") or []}
+    found = {p["productId"]: normalize_product(p) for p in body.get("products") or []}
+    client.remember(list(found.values()))
+    return found
 
 
 def resolve_product_id(client: Monoprix, value: str) -> str:
@@ -519,9 +554,12 @@ def resolve_product_id(client: Monoprix, value: str) -> str:
     if not ref:
         raise click.BadParameter(f"{value!r} is not a product; pass a ref (MPX_875909), an id or a product URL. "
                                  "Find them with `monoprix search <term>`.")
+    if ref in client.ref_ids:
+        return client.ref_ids[ref]
     pid = (bop(client, ref).get("product") or {}).get("productId")
     if not pid:
         raise click.BadParameter(f"No product {ref}; find refs with `monoprix search <term>`.")
+    client.remember([{"ref": ref, "id": pid}])
     return pid
 
 
@@ -630,11 +668,16 @@ PRETTY_OPT = click.option("--pretty", is_flag=True, help="Rich table for a human
 @click.group(context_settings={"help_option_names": ["-h", "--help"]},
              epilog="\b\nExamples:\n  monoprix search 'lait demi écrémé'\n  monoprix add MPX_875909:2 --yes\n  monoprix cart")
 @click.option("--debug", is_flag=True, help="Log HTTP details to stderr.")
+@click.option("--no-cache", is_flag=True, help="Ignore the ref → product id cache.")
 @click.pass_context
-def cli(ctx, debug):
+def cli(ctx, debug, no_cache):
     """Shop on courses.monoprix.fr: search products, read favourites, fill the cart."""
     logging.basicConfig(level=logging.DEBUG if debug else logging.INFO, format="%(message)s", stream=sys.stderr)
     ctx.obj = Monoprix()
+    if not no_cache:
+        # Saves every ref seen, so `add REF…` costs no catalogue call per ref.
+        ctx.obj.use_ref_cache(REF_CACHE)
+        ctx.call_on_close(ctx.obj.save_ref_cache)
 
 
 @cli.command(epilog="\b\nExamples:\n  monoprix whoami\n  monoprix whoami --json")
