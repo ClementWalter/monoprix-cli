@@ -90,6 +90,10 @@ product URL (`https://courses.monoprix.fr/products/…/MPX_875909`).
 
 ## Recipes
 
+- **Before composing any basket, read `~/.config/monoprix-cli/preferences.md`**
+  when it exists: the household's brand rules, products never to buy, fixed
+  items and quantities. They override the defaults below. When the user
+  corrects a preference or a quantity, update that file.
 - **Do the weekly basket:** `monoprix deals --due --horizon 3` and
   `monoprix usual --due --horizon 3`. For each due product, tell the user
   what to buy, e.g. "you usually take 2 Monoprix pain de mie (3.60 €/kg);
