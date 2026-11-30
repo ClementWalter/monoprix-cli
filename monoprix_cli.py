@@ -369,35 +369,36 @@ def promo_trigger(promo: dict) -> int:
     return 1
 
 
-def deal(p: dict, qty: int) -> dict:
-    """What `qty` packs of product `p` cost: at the till, back in the M+ wallet, and per unit.
+def offer_deal(p: dict, qty: int, pr: dict | None) -> dict:
+    """What `qty` packs of product `p` cost under the single offer `pr` (None: no offer).
 
     Lots that mix several products of one promotion are not modelled: the
     figure is for `qty` packs of this product alone.
     """
+    kind = pr["kind"] if pr else None
     price = Decimal(p["price"] or 0)
     base = price * qty
-    cost = Decimal(p["promo_price"]) * qty if p.get("promo_price") else base
+    # promoPrice is the immediate cut already applied; a different offer replaces it.
+    own_price = p.get("promo_price") and (kind is None or kind.startswith("immediate"))
+    cost = Decimal(p["promo_price"]) * qty if own_price else base
     cashback = Decimal(0)
-    for pr in p["promotions"]:
-        kind, pct = pr["kind"], Decimal(pr.get("pct", 0)) / 100
-        if kind == "nth_off":
-            cost -= (qty // int(pr["n"])) * price * pct
-        elif kind == "free":
-            cost -= (qty // promo_trigger(pr)) * int(pr["b"]) * price
-        elif kind == "immediate_pct" and not p.get("promo_price"):
-            cost -= base * pct
-        elif kind == "immediate_eur" and not p.get("promo_price"):
-            cost -= Decimal(pr["eur"]) * qty
-        elif kind == "cashback_pct":
-            cashback += cost * pct
-        elif kind == "cashback_nth":
-            cashback += (qty // int(pr["n"])) * price * pct
-        elif kind == "cashback_fixed" and qty >= int(pr["n"]):
-            cashback += Decimal(pr["eur"])
+    pct = Decimal(pr.get("pct", 0)) / 100 if pr else Decimal(0)
+    if kind == "nth_off":
+        cost -= (qty // int(pr["n"])) * price * pct
+    elif kind == "free":
+        cost -= (qty // promo_trigger(pr)) * int(pr["b"]) * price
+    elif kind == "immediate_pct" and not own_price:
+        cost -= base * pct
+    elif kind == "immediate_eur" and not own_price:
+        cost -= Decimal(pr["eur"]) * qty
+    elif kind == "cashback_pct":
+        cashback += cost * pct
+    elif kind == "cashback_nth":
+        cashback += (qty // int(pr["n"])) * price * pct
+    elif kind == "cashback_fixed" and qty >= int(pr["n"]):
+        cashback += Decimal(pr["eur"])
     net = cost - cashback
     unit_amount = Decimal(p["unit_amount"]) if p.get("unit_amount") else None
-    triggers = [promo_trigger(pr) for pr in p["promotions"] if pr["kind"] != "other"]
     return {
         "qty": qty,
         "regular_cost": str(base.quantize(CENT, ROUND_HALF_UP)),
@@ -407,8 +408,33 @@ def deal(p: dict, qty: int) -> dict:
         "saving_pct": int(((1 - net / base) * 100).quantize(Decimal(1), ROUND_HALF_UP)) if base else 0,
         "unit_net": str((net / (unit_amount * qty)).quantize(CENT, ROUND_HALF_UP)) if unit_amount else None,
         "unit": p.get("unit"),
-        "deal_qty": max(triggers, default=1),
+        "deal_qty": promo_trigger(pr) if pr else 1,
+        "offer": pr["text"] if pr else None,
     }
+
+
+def priced_offers(p: dict) -> list[dict | None]:
+    return [pr for pr in p.get("promotions") or [] if pr["kind"] != "other"] or [None]
+
+
+def best_offer(p: dict) -> dict | None:
+    """The offer saving most once triggered. Offers never stack at the till (checked on a
+    cart 2026-11-30), and the site may list one offer twice under two ids."""
+    return max(priced_offers(p), key=lambda pr: offer_deal(p, promo_trigger(pr) if pr else 1, pr)["saving_pct"])
+
+
+def best_deal(p: dict) -> dict:
+    """The best single offer, priced at the quantity that triggers it."""
+    pr = best_offer(p)
+    return offer_deal(p, promo_trigger(pr) if pr else 1, pr)
+
+
+def deal(p: dict, qty: int) -> dict:
+    """What `qty` packs cost under the one offer cheapest at that quantity; on a tie the best
+    offer overall, so `deal_qty` says how many to buy to trigger it."""
+    best = best_offer(p)
+    return min((offer_deal(p, qty, pr) for pr in priced_offers(p)),
+               key=lambda d: (Decimal(d["net"]), d["offer"] != (best or {}).get("text")))
 
 
 def deal_text(d: dict) -> str:
@@ -1107,7 +1133,7 @@ def promotions(client: Monoprix, category: str | None, favorites: bool) -> list[
 
     rows = cached(client, f"rows-{category or 'all'}{'-favorites' if favorites else ''}", pull)
     for r in rows:
-        r["deal"] = deal(r, deal(r, 1)["deal_qty"])
+        r["deal"] = best_deal(r)
     return rows
 
 

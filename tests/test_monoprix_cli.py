@@ -502,6 +502,34 @@ def test_deal_qty(m, promo, texts, deal_qty):
     assert m.deal(promo("2.00", texts), 1)["deal_qty"] == deal_qty
 
 
+def test_deal_counts_a_duplicated_offer_once(m, promo):
+    assert m.deal(promo("2.00", ["30% cagnottés", "30% cagnottés"]), 1)["net"] == "1.40"
+
+
+def test_deal_keeps_only_the_cheapest_offer(m, promo):
+    assert m.deal(promo("4.95", ["-34%  cagnottés", "50% cagnotté sur le 2ème produit"]), 2)["net"] == "6.53"
+
+
+def test_deal_names_the_offer_kept(m, promo):
+    assert m.deal(promo("4.95", ["-34%  cagnottés", "50% cagnotté sur le 2ème produit"]), 2)["offer"] == "-34%  cagnottés"
+
+
+def test_deal_tie_points_to_the_best_offer(m, promo):
+    assert m.deal(promo("2.00", ["-50% sur le 2ème produit", "2 +1 offert"]), 1)["deal_qty"] == 3
+
+
+def test_deal_other_offer_drops_promo_price(m, promo):
+    assert m.deal(promo("3.00", ["-10% remise immédiate", "50% cagnottés"], promo_price="2.70"), 1)["net"] == "1.50"
+
+
+@pytest.mark.parametrize("texts,deal_qty", [
+    (["30% cagnottés", "-50% sur le 2ème produit"], 1),
+    (["-60% sur le 2ème produit", "10% cagnottés"], 2),
+])
+def test_best_deal_prices_the_best_offer_at_its_trigger(m, promo, texts, deal_qty):
+    assert m.best_deal(promo("2.00", texts))["deal_qty"] == deal_qty
+
+
 def test_deal_text(m, promo):
     assert m.deal_text(m.deal(promo("2.00", ["-50% sur le 2ème produit"], unit_price="4.00"), 2)) == \
         "2× 3.00 € net (-25%), 3.00 €/1kg"

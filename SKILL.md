@@ -120,6 +120,10 @@ product URL (`https://courses.monoprix.fr/products/…/MPX_875909`).
 - `net` = what you pay at the till minus the M+ cashback ("cagnotté"), which
   lands in the Monoprix wallet for a later order. `cost` is the till price
   alone and `cashback` the wallet part: say which one you quote.
+- A product with several offers gets **one**: they do not stack at the till
+  (checked on a cart, 2026-11-30), and the site sometimes lists one offer
+  twice. `deal.offer` names the offer kept: the cheapest at that quantity
+  (`promotions` and `--best`: the best once triggered).
 - `unit_net` is the net price per kg, litre or item (`unit`); compare products
   on it, never on pack price.
 - `deal_qty` is the quantity that triggers the offer once (2 for "-50% sur le
