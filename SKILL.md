@@ -169,6 +169,14 @@ product URL (`https://courses.monoprix.fr/products/…/MPX_875909`).
   (`MONOPRIX_PROMO_TTL_HOURS`). stderr says `from cache (N min old)`; quote
   that age when it matters, `--refresh` to re-pull, global `--no-cache` to
   bypass. Each category (and `--favorites`) is cached apart.
+- **Anti-gaspi offers** (« Promo anti-gaspi: -30% de remise immédiate », a
+  `FLASH-SALE-…` promotion on stock near its use-by date) appear on **no**
+  promotions page, category or filter (checked 2026-11-30, site and API):
+  `promotions` cannot list them. They show wherever the product does
+  (`search`, `product`, `usual`, `deals`, `cart`) with
+  `promotions[].anti_gaspi: true` and the cut price in `promo_price`. Mention
+  the short shelf life (`product --raw`: `guaranteedProductLife`) when you
+  propose one.
 - « Offre du moment » gives no amount: such products show 0% and sink in
   `--best` (10 of 4982 measured).
 - Search queries are cut at 50 characters (the website does the same).

@@ -336,7 +336,7 @@ PROMO_PATTERNS = [
     ("cashback_nth", re.compile(r"(?P<pct>\d+)\s*% cagnott\w* sur le (?P<n>\d+)\D")),
     ("cashback_pct", re.compile(r"(?P<pct>\d+)\s*%\s*cagnott")),
     ("cashback_fixed", re.compile(r"(?P<eur>\d+(?:[.,]\d+)?)\s*€\s*(?:cagnott|sur votre cagnotte)\D*?(?:dès|achat d\W*)\s*(?P<n>\d+)?")),
-    ("immediate_pct", re.compile(r"-(?P<pct>\d+)\s*%\s*remise imm")),
+    ("immediate_pct", re.compile(r"-(?P<pct>\d+)\s*%\s*(?:de\s+)?remise imm")),
     ("immediate_eur", re.compile(r"^-(?P<eur>\d+(?:[.,]\d+)?)\s*€$")),
 ]
 CENT = Decimal("0.01")
@@ -345,7 +345,9 @@ CENT = Decimal("0.01")
 def parse_promotion(x: dict) -> dict:
     """{'id', 'text', 'type', 'kind', ...numbers} from one API promotion."""
     text = (x.get("description") or "").split(" - ")[0].strip()
-    out = {"id": x.get("promoId"), "text": text, "type": (x.get("type") or "").lower(), "kind": "other"}
+    out = {"id": x.get("promoId"), "text": text, "type": (x.get("type") or "").lower(), "kind": "other",
+           # Anti-gaspi: a flash sale on stock near its use-by date, listed on no promotions page.
+           "anti_gaspi": (x.get("retailerPromotionId") or "").startswith("FLASH-SALE") or "gaspi" in text.lower()}
     for kind, rx in PROMO_PATTERNS:
         m = rx.search(text)
         if m:

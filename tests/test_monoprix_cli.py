@@ -444,6 +444,7 @@ def test_clear_empty_cart(invoke, stub):
     ("50% cagnotté sur le 2ème produit - Cliquez ici", "cashback_nth"),
     ("Rien que pour vous : 0,60€ cagnottés dès 1 produit - Cliquez ici", "cashback_fixed"),
     ("-30% remise immédiate", "immediate_pct"),
+    ("Promo anti-gaspi: -30% de remise immédiate", "immediate_pct"),
     ("-5€", "immediate_eur"),
     ("Offre du moment", "other"),
 ])
@@ -500,6 +501,19 @@ def test_deal_unit_net(m, promo):
 @pytest.mark.parametrize("texts,deal_qty", [(["-50% sur le 2ème produit"], 2), (["2 +1 offert"], 3), ([], 1)])
 def test_deal_qty(m, promo, texts, deal_qty):
     assert m.deal(promo("2.00", texts), 1)["deal_qty"] == deal_qty
+
+
+@pytest.mark.parametrize("promo_json,flag", [
+    ({"description": "Promo anti-gaspi: -30% de remise immédiate", "retailerPromotionId": "FLASH-SALE-0000"}, True),
+    ({"description": "-30% de remise immédiate", "retailerPromotionId": "FLASH-SALE-0000"}, True),
+    ({"description": "-30% remise immédiate", "retailerPromotionId": "9000000000_france_1"}, False),
+])
+def test_parse_promotion_flags_anti_gaspi(m, promo_json, flag):
+    assert m.parse_promotion(promo_json)["anti_gaspi"] is flag
+
+
+def test_deal_anti_gaspi_uses_promo_price(m, promo):
+    assert m.deal(promo("3.09", ["Promo anti-gaspi: -30% de remise immédiate"], promo_price="2.16"), 1)["net"] == "2.16"
 
 
 def test_deal_counts_a_duplicated_offer_once(m, promo):
