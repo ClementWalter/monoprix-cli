@@ -1080,7 +1080,8 @@ def promo_categories(body: dict) -> list[dict]:
 
 def cached(client: Monoprix, key: str, fetch):
     """`fetch()`, through `<cache>/promotions/<key>.json` while younger than PROMO_TTL."""
-    path = client.cache_dir / "promotions" / f"{re.sub(r'[^\w-]', '_', key)}.json" if client.cache_dir else None
+    slug = re.sub(r"[^\w-]", "_", key)  # Outside the f-string: a backslash there needs Python 3.12.
+    path = client.cache_dir / "promotions" / f"{slug}.json" if client.cache_dir else None
     if path and not client.refresh:
         try:
             entry = jsonlib.loads(path.read_text())
